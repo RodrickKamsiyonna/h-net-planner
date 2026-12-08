@@ -34,7 +34,7 @@ from hnet.utils.data import (
     SyntheticByteDataset,
     collect_probe_sequences,
 )
-from hnet.utils.viz import render_tokenization_html
+from hnet.utils.viz import render_tokenization_ansi, render_tokenization_html
 
 
 def parse_args() -> argparse.Namespace:
@@ -82,6 +82,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--viz-interval", type=int, default=500, help="Log tokenization HTML every N steps")
     p.add_argument("--viz-num-seqs", type=int, default=10, help="Number of corpus sequences to visualize")
+    p.add_argument(
+        "--viz-print-seqs",
+        type=int,
+        default=2,
+        help="Number of probe sequences to print with ANSI colors in terminal (0=all, -1=disable)",
+    )
+    p.add_argument(
+        "--viz-print-bytes",
+        type=int,
+        default=0,
+        help="Max bytes per sequence printed in terminal (0=full sequence)",
+    )
     p.add_argument("--save-interval", type=int, default=2000)
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
@@ -191,6 +203,8 @@ def run_probe_visualization(
     step: int,
     wandb_run,
     save_dir: Optional[Path] = None,
+    print_seqs: int = 2,
+    print_bytes: int = 0,
 ) -> dict:
     raw_model.eval()
     probe_dev = probe_ids.to(device=device, non_blocking=True)
@@ -212,6 +226,19 @@ def run_probe_visualization(
         stage1_token_mse=out.stage1.token_mse,
         step=step,
     )
+
+    if print_seqs >= 0:
+        ansi_text = render_tokenization_ansi(
+            input_ids=probe_ids,
+            stage1_boundary_mask=out.stage1.boundary_mask,
+            stage1_cu_seqlens=out.stage1.cu_seqlens,
+            stage2_boundary_mask=out.stage2.boundary_mask,
+            stage2_cu_seqlens=out.stage2.cu_seqlens,
+            step=step,
+            num_seqs=print_seqs,
+            max_bytes=print_bytes,
+        )
+        print(ansi_text, flush=True)
 
     if save_dir is not None:
         viz_dir = save_dir / "viz"
@@ -408,6 +435,8 @@ def main() -> None:
                 step=0,
                 wandb_run=wandb_run,
                 save_dir=save_dir,
+                print_seqs=args.viz_print_seqs,
+                print_bytes=args.viz_print_bytes,
             )
         if world_size > 1:
             dist.barrier()
@@ -539,6 +568,8 @@ def main() -> None:
                         step=step,
                         wandb_run=wandb_run,
                         save_dir=save_dir,
+                        print_seqs=args.viz_print_seqs,
+                        print_bytes=args.viz_print_bytes,
                     )
                     print(
                         f"[Viz @ step {step}] Stage 1: {probe_stats['probe/stage1_bytes_per_section']:.2f} B/sec | "

@@ -15,7 +15,7 @@ from hnet.modules.mamba2_fallback import PureMamba2
 from hnet.modules.sigreg import SIGReg
 from hnet.modules.utils import get_seq_idx
 from hnet.utils.data import collect_probe_sequences
-from hnet.utils.viz import render_tokenization_html
+from hnet.utils.viz import render_tokenization_ansi, render_tokenization_html
 
 
 def test_pure_mamba2_seq_idx_isolation():
@@ -156,6 +156,17 @@ def test_hnet_planner_end_to_end_and_viz():
     assert "<span " in s1_html and "<span " in s2_html
     assert stats["probe/stage1_bytes_per_section"] >= 1.0
     assert stats["probe/stage2_bytes_per_section"] >= stats["probe/stage1_bytes_per_section"]
+
+    ansi_out = render_tokenization_ansi(
+        input_ids=probe_ids,
+        stage1_boundary_mask=out.stage1.boundary_mask,
+        stage1_cu_seqlens=out.stage1.cu_seqlens,
+        stage2_boundary_mask=out.stage2.boundary_mask,
+        stage2_cu_seqlens=out.stage2.cu_seqlens,
+        step=500,
+        num_seqs=2,
+    )
+    assert "\033[48;5;" in ansi_out and "Stage 1 @ step 500" in ansi_out and "Stage 2 @ step 500" in ansi_out
     print(
         f"[PASS] test_hnet_planner_end_to_end_and_viz "
         f"(s2_lens={s2_lens}, s1_comp={stats['probe/stage1_bytes_per_section']:.2f}x, "

@@ -27,6 +27,24 @@ SECTION_COLORS = [
     "#f1c0e8",  # orchid
 ]
 
+# Matching 256-color ANSI pastel background codes (paired with black text \033[30m)
+ANSI_BG_COLORS = [
+    223,  # peach
+    194,  # mint
+    159,  # sky
+    183,  # lavender
+    219,  # pink
+    229,  # butter
+    217,  # coral
+    153,  # periwinkle
+    157,  # sage
+    224,  # apricot
+    195,  # seafoam
+    218,  # orchid
+]
+ANSI_RESET = "\033[0m"
+ANSI_FG_DARK = "\033[30m"
+
 
 def _extract_spans_from_boundaries(boundary_mask: List[bool]) -> List[Tuple[int, int]]:
     """
@@ -214,3 +232,90 @@ def render_tokenization_html(
         "probe/stage2_total_sections": total_s2_sections,
     }
     return stage1_html, stage2_html, stats
+
+
+def _render_sequence_ansi(
+    seq_bytes: List[int],
+    spans: List[Tuple[int, int]],
+    seq_idx: int,
+    stage_label: str,
+    max_bytes: int = 0,
+) -> str:
+    """
+    Renders a single sequence's byte spans as ANSI 256-color background-highlighted text
+    suitable for direct terminal / Kaggle notebook stdout display.
+    """
+    n_bytes = len(seq_bytes)
+    n_sections = len(spans)
+    compression = n_bytes / max(1, n_sections)
+
+    header = (
+        f"\033[1m[{stage_label} | Seq #{seq_idx + 1} | "
+        f"{n_bytes} bytes -> {n_sections} sections ({compression:.2f} B/sec)]\033[0m\n"
+    )
+
+    chunks_out: List[str] = []
+    for sec_idx, (s, e) in enumerate(spans):
+        if max_bytes > 0 and s >= max_bytes:
+            chunks_out.append("...")
+            break
+        e_clipped = min(e, max_bytes) if max_bytes > 0 else e
+        bg = ANSI_BG_COLORS[sec_idx % len(ANSI_BG_COLORS)]
+        style = f"\033[48;5;{bg}m{ANSI_FG_DARK}"
+        raw_chunk = bytes(b for b in seq_bytes[s:e_clipped] if b < 254)
+        text = raw_chunk.decode("utf-8", errors="replace")
+        # Reset ANSI before any newline so the background color doesn't bleed across the terminal width
+        text = text.replace("\r", "").replace("\n", f"↵{ANSI_RESET}\n{style}")
+        chunks_out.append(f"{style}{text}{ANSI_RESET}")
+
+    return header + "".join(chunks_out)
+
+
+def render_tokenization_ansi(
+    input_ids: torch.Tensor,
+    stage1_boundary_mask: torch.Tensor,
+    stage1_cu_seqlens: torch.Tensor,
+    stage2_boundary_mask: torch.Tensor,
+    stage2_cu_seqlens: torch.Tensor,
+    step: int = 0,
+    num_seqs: int = 2,
+    max_bytes: int = 0,
+) -> str:
+    """
+    Renders colored ANSI terminal output for both Stage 1 and Stage 2 tokenizations.
+    """
+    B = input_ids.shape[0]
+    n_show = B if num_seqs <= 0 else min(B, num_seqs)
+
+    ids_cpu = input_ids[:n_show].detach().cpu().tolist()
+    s1_mask_cpu = stage1_boundary_mask.detach().cpu().tolist()
+    s1_cu = stage1_cu_seqlens.detach().cpu().tolist()
+    s2_mask_cpu = stage2_boundary_mask.detach().cpu().tolist()
+    s2_cu = stage2_cu_seqlens.detach().cpu().tolist()
+
+    lines: List[str] = [
+        f"\n{'=' * 72}",
+        f" Tokenization Visualization @ Step {step} (showing {n_show}/{B} probe seqs)",
+        f"{'=' * 72}",
+    ]
+
+    for b in range(n_show):
+        b1_s, b1_e = s1_cu[b], s1_cu[b + 1]
+        b2_s, b2_e = s2_cu[b], s2_cu[b + 1]
+
+        s1_spans = _extract_spans_from_boundaries(s1_mask_cpu[b1_s:b1_e])
+        s2_byte_spans = _map_stage2_to_byte_spans(s1_spans, s2_mask_cpu[b2_s:b2_e])
+
+        lines.append(
+            _render_sequence_ansi(
+                ids_cpu[b], s1_spans, seq_idx=b, stage_label=f"Stage 1 @ step {step}", max_bytes=max_bytes
+            )
+        )
+        lines.append(
+            _render_sequence_ansi(
+                ids_cpu[b], s2_byte_spans, seq_idx=b, stage_label=f"Stage 2 @ step {step}", max_bytes=max_bytes
+            )
+        )
+        lines.append("-" * 72)
+
+    return "\n".join(lines) + "\n"
