@@ -1,0 +1,24 @@
+{
+    "vocab_size": 256,
+    "d_model": [512, 768],
+    "n_layers": [4, 4],
+    "byte_encoder_mult": 2,
+    "predictor_mult": 1,
+    "ssm_cfg": {
+        "d_conv": 4,
+        "expand": 2,
+        "d_state": 128,
+        "headdim": 64,
+        "chunk_size": 128,
+        "use_mamba_ssm": null
+    },
+    "sigreg_slices": 256,
+    "sigreg_points": 17,
+    "sigreg_t_max": 3.0,
+    "sigreg_scale_by_n": false,
+    "sigreg_slice_chunk_size": 128,
+    "sigreg_weight_stage1": 1.0,
+    "sigreg_weight_stage2": 1.0,
+    "stage2_loss_weight": 1.0,
+    "detach_between_stages": false
+}

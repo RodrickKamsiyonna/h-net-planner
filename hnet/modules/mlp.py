@@ -3,7 +3,11 @@
 import torch.nn as nn
 import torch.nn.functional as F
 
-from flash_attn.ops.activations import swiglu
+try:
+    from flash_attn.ops.activations import swiglu
+except Exception:
+    def swiglu(gate, y):
+        return F.silu(gate) * y
 
 
 class SwiGLU(nn.Module):

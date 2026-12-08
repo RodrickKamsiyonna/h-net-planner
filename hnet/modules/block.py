@@ -3,30 +3,61 @@
 from functools import partial
 from typing import Optional
 
+import torch
 from torch import nn, Tensor
 
-from flash_attn.ops.triton.layer_norm import RMSNorm
-from mamba_ssm.modules.mamba2 import Mamba2
-
-from .mha import CausalMHA
+from .rmsnorm import RMSNorm
+from .mamba2_fallback import PureMamba2
 from .mlp import SwiGLU
 
+try:
+    from mamba_ssm.modules.mamba2 import Mamba2 as _Mamba2SSM
+    import causal_conv1d  # noqa: F401
+    HAS_MAMBA_SSM = True
+except Exception:
+    _Mamba2SSM = None
+    HAS_MAMBA_SSM = False
 
-class Mamba2Wrapper(Mamba2):
+
+def _select_mamba2_cls(use_mamba_ssm: Optional[bool] = None):
     """
-    Mamba2 wrapper class that has the same inference interface as the CausalMHA class.
+    Use `mamba_ssm.modules.mamba2.Mamba2` when CUDA + mamba_ssm + causal_conv1d
+    are available (full `seq_idx` support), otherwise fall back to `PureMamba2`.
+    """
+    if use_mamba_ssm is False:
+        return PureMamba2
+    if HAS_MAMBA_SSM and torch.cuda.is_available():
+        return _Mamba2SSM
+    return PureMamba2
+
+
+class Mamba2Wrapper(nn.Module):
+    """
+    Mamba2 wrapper class with unified interface across `mamba_ssm.Mamba2` and `PureMamba2`.
     """
 
-    def step(self, hidden_states, inference_params):
-        # Don't use _get_states_from_cache because we want to assert that they exist
-        conv_state, ssm_state = inference_params.key_value_memory_dict[
-            self.layer_idx
-        ] # init class of Mamba2 accepts layer_idx
-        result, conv_state, ssm_state = super().step(
-            hidden_states, conv_state, ssm_state
+    def __init__(self, d_model, use_mamba_ssm: Optional[bool] = None, **kwargs):
+        super().__init__()
+        mamba_cls = _select_mamba2_cls(use_mamba_ssm=use_mamba_ssm)
+        self.layer_idx = kwargs.get("layer_idx", None)
+        self.backend = "mamba_ssm" if mamba_cls is _Mamba2SSM else "pytorch_ssd"
+        self.mamba = mamba_cls(d_model, **kwargs)
+
+    def forward(self, hidden_states, inference_params=None, **mixer_kwargs):
+        return self.mamba(hidden_states, inference_params=inference_params, **mixer_kwargs)
+
+    def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
+        return self.mamba.allocate_inference_cache(
+            batch_size, max_seqlen, dtype=dtype, **kwargs
         )
 
-        # Update the state cache in-place
+    def step(self, hidden_states, inference_params):
+        conv_state, ssm_state = inference_params.key_value_memory_dict[
+            self.layer_idx
+        ]
+        result, conv_state, ssm_state = self.mamba.step(
+            hidden_states, conv_state, ssm_state
+        )
         inference_params.key_value_memory_dict[self.layer_idx][0].copy_(conv_state)
         inference_params.key_value_memory_dict[self.layer_idx][1].copy_(ssm_state)
         return result
@@ -48,6 +79,8 @@ def create_block(
 
     # Mixer
     if arch in ("t", "T"):
+        from .mha import CausalMHA
+
         mixer_cls = partial(
             CausalMHA, **attn_cfg, **factory_kwargs, layer_idx=layer_idx
         )
@@ -102,8 +135,7 @@ class Block(nn.Module):
         else:
             self.mlp = None
 
-        assert RMSNorm is not None, "Triton is not installed"
-        assert isinstance(self.norm1, RMSNorm), "Only RMSNorm is supported"
+        assert RMSNorm is not None, "RMSNorm is not available"
 
     def forward(
         self,

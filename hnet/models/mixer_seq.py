@@ -4,7 +4,11 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
-from flash_attn.utils.generation import GenerationMixin
+try:
+    from flash_attn.utils.generation import GenerationMixin
+except Exception:
+    class GenerationMixin:
+        pass
 
 from .hnet import HNet, HNetState
 from .config_hnet import HNetConfig

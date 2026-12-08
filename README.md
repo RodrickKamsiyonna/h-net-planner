@@ -1,90 +1,85 @@
-# H-Net
+# H-Net Planner: Hierarchical Delta-H Predictive Tokenizer with SIGReg
 
-<table width="100%">
-  <tr>
-    <td><img src="assets/english.gif" alt="English" width="100%"></td>
-    <td><img src="assets/code.gif" alt="Code" width="100%"></td>
-  </tr>
-  <tr>
-    <td><img src="assets/chinese.gif" alt="Chinese" width="100%"></td>
-    <td><img src="assets/korean.gif" alt="Korean" width="100%"></td>
-  </tr>
-</table>
+Built on top of [H-Net](https://github.com/goombalab/hnet), this repository trains a lightweight 2-stage hierarchical byte tokenizer on **FineWeb-Edu** using **next-step $\Delta h$ prediction**, **SIGReg** ([arXiv:2511.08544](https://arxiv.org/abs/2511.08544)) to prevent representation collapse, and **telescoping $\Delta h$ section pooling**.
 
-> **Dynamic Chunking for End-to-End Hierarchical Sequence Modeling**\
-> Sukjun Hwang, Brandon Wang, Albert Gu\
-> Paper: https://arxiv.org/abs/2507.07955
+Designed for **Kaggle 2× T4 GPUs (DDP + fp16)** with full **Weights & Biases** loss tracking and colored HTML tokenization visualizations every 500 steps.
 
-## About
-![H-Net](assets/arch.png "H-Net Architecture")
+---
 
-This repository contains code of the H-Net architecture. Most of the code lies in `hnet/`, which has the following structure:
+## Architecture Overview
 
-```
-configs/
-hnet/
-├── models/            # Directory for H-Net
-|   ├── config_hnet.py     (defines the config for the H-Net)
-|   ├── hnet.py            (h-net as a (B, L, D) -> (B, L, D) sequence model)
-│   └── mixer_seq.py       (wrapper to turn h-net into a language model)
-└── modules/           # Directory of model components
-    ├── dc.py              (modeling code for the dynamic chunking mechanism)
-    └── isotropic.py       (code for isotropic, i.e. non-hierarchical components)
-generate.py        # Script for inference/generation
-```
+1. **Stage 1 Byte MLP Encoder (`d = 512`)**:
+   Each raw UTF-8 byte (`vocab_size = 256`) is embedded and encoded via a residual SwiGLU MLP into a 512-dim vector.
+2. **Stage 1 Mamba-2 Backbone (`4 layers, d = 512`)**:
+   Processes packed sequences `(T, 512)` using H-Net's `cu_seqlens` / `seq_idx` convention so states reset cleanly at document boundaries.
+3. **Delta-H Predictor + MSE + SIGReg**:
+   - For every valid internal transition $t$ across all sequences in the batch, the true representation change is $\Delta h_t = h_t - h_{t-1}$.
+   - A predictor MLP predicts $\widehat{\Delta h}_t = P_1(h_{t-1})$ and minimizes per-token MSE $e_t = \frac{1}{D}\|\widehat{\Delta h}_t - \Delta h_t\|_2^2$.
+   - **SIGReg** (Epps-Pulley sketched isotropic Gaussian regularizer, synchronized across DDP ranks) is applied directly to $\Delta h$ to prevent collapse without stop-gradients or momentum encoders.
+4. **MSE-Threshold Boundary Detection**:
+   - Position $t$ starts a new section if $e_t \ge \bar{e}$ (the average token MSE being minimized), and continues the current section if $e_t < \bar{e}$ (sequence starts are always boundaries).
+5. **Telescoping Delta-H Pooling (`DeltaHPoolLayer`)**:
+   - Each detected section spanning bytes $[s, e]$ is pooled as the Mamba state difference:
+     $$h_{\text{section}} = h_e - h_{s-1} \quad (\text{with } h_{-1} = 0 \text{ for the first section of a sequence})$$
+   - Variable post-pooling sequence lengths across the batch are packed via `next_cu_seqlens` and `seq_idx`, exactly as in H-Net.
+6. **Stage 2 (`512 -> 768`, `4 Mamba-2 layers`)**:
+   - Pooled Stage-1 $\Delta h$ tokens are linearly projected from `512` to `768`, passed through Stage-2 Mamba-2, and trained end-to-end with the same $\Delta h$ MSE + SIGReg loss and Stage-2 boundary detection.
 
-## Installation
+---
 
-### Requirements:
-- PyTorch >= 2.5.1
+## Quickstart on Kaggle (2× T4 DDP + WandB)
 
-Clone the repository and install package.
-``` sh
-git clone https://github.com/goombalab/hnet
-cd hnet
+```bash
+# 1. Clone and install (T4-safe: does NOT require Ampere-only flash_attn!)
+git clone https://github.com/RodrickKamsiyonna/h-net-planner.git
+cd h-net-planner
 pip install -e .
+
+# Optional: if prebuilt wheels matching your Kaggle PyTorch/CUDA are available,
+# mamba-ssm + causal-conv1d will be auto-detected for fused Triton/CUDA kernels.
+# Otherwise, the exact Pure-PyTorch Chunked SSD Mamba-2 backend runs automatically on T4.
+
+# 2. Authenticate WandB
+export WANDB_API_KEY="your_wandb_api_key"
+
+# 3. Launch 2x T4 DDP training on FineWeb-Edu
+# (NCCL_P2P_DISABLE=1 is recommended on Kaggle T4 PCIe instances)
+NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 train_planner.py \
+    --config configs/hnet_planner_2stage.json \
+    --seq-len 1024 \
+    --batch-size 4 \
+    --grad-accum-steps 4 \
+    --max-steps 20000 \
+    --viz-interval 500 \
+    --viz-num-seqs 10 \
+    --wandb-project hnet-planner
 ```
 
+### Logged to WandB
+- **Losses**: `loss/total`, `loss/stage1_mse`, `loss/stage1_sigreg`, `loss/stage1_total`, `loss/stage2_mse`, `loss/stage2_sigreg`, `loss/stage2_total`
+- **Tokenizer stats**: Stage 1 & Stage 2 boundary rates and compression ratios (`bytes/section`)
+- **Collapse monitors**: `stats/stage1_delta_h_std`, `stats/stage1_delta_h_norm`, `stats/stage2_delta_h_std`, `stats/stage2_delta_h_norm`
+- **Visualizations (every 500 steps)**: `viz/stage1_tokenization` and `viz/stage2_tokenization` — colored HTML highlights of 10 held-out FineWeb-Edu sequences of training `seq_len` where each distinct section has its own background color and hover tooltip.
 
-We strongly recommend building **mamba_ssm** package from [**the latest source**](https://github.com/state-spaces/mamba) as follows:
-``` sh
-git clone https://github.com/state-spaces/mamba
-cd mamba
-pip install .
+---
+
+## Running Tests
+
+```bash
+pip install -e .
+python3 tests/test_planner.py
 ```
 
-## Pretrained Models
+---
 
-Pretrained models are uploaded to
-[Hugging Face](https://huggingface.co/cartesia-ai): `hnet_1stage_L`, `hnet_2stage_L`,
-`hnet_1stage_XL`, `hnet_2stage_XL`.
-We trained our models on the 100B-Token subset of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu). <em>Large</em> and <em>XL</em> are compute-matched to GPT-3 <em>Large</em> and <em>XL</em>, respectively.
+## Key Files
 
-We also provide model weights for Chinese and Code, each trained using the 46B-Token subset of [FineWeb-Edu Chinese V2.1](https://huggingface.co/datasets/opencsg/Fineweb-Edu-Chinese-V2.1) and [Pile Github](https://huggingface.co/datasets/EleutherAI/pile): `hnet_2stage_XL_chinese`, `hnet_2stage_XL_code`.
-
-You can find specifics of these models at [configs](configs), and more details from the paper.
-
-
-## Text Generation
-
-We provide [generate.py](generate.py) for text generation that you can use with the pretrained checkpoints.
-
-### Examples
-``` sh
-python generate.py --model-path [MODEL_CKPT] --config-path [CONFIG]
-python generate.py --model-path hnet_2stage_XL.pt --config-path configs/hnet_2stage_XL.json --max-tokens 1024 --temperature 1.0 --top-p 1.0
-```
-
-
-## Citation
-
-If you use this codebase, or otherwise find our work valuable, please cite H-Net:
-
-```
-@article{hnet,
-  title={Dynamic Chunking for End-to-End Hierarchical Sequence Modeling},
-  author={Hwang, Sukjun and Wang, Brandon and Gu, Albert},
-  journal={arXiv preprint arXiv:2507.07955},
-  year={2025}
-}
-```
+- [hnet/models/planner.py](hnet/models/planner.py) — `ByteMLPEncoder`, `DeltaHPredictor`, `DeltaHPoolLayer`, `HNetPlannerStage`, `HNetPlanner`
+- [hnet/models/config_planner.py](hnet/models/config_planner.py) — `HNetPlannerConfig` & `PlannerSSMConfig`
+- [hnet/modules/sigreg.py](hnet/modules/sigreg.py) — DDP-aware SIGReg (Epps-Pulley) regularizer
+- [hnet/modules/mamba2_fallback.py](hnet/modules/mamba2_fallback.py) — Pure-PyTorch Chunked SSD Mamba-2 with exact `seq_idx` state reset
+- [hnet/modules/rmsnorm.py](hnet/modules/rmsnorm.py) — T4/CPU-safe `RMSNorm` drop-in replacement
+- [hnet/utils/data.py](hnet/utils/data.py) — Streaming FineWeb-Edu byte dataset & probe sequence collector
+- [hnet/utils/viz.py](hnet/utils/viz.py) — Colored HTML tokenization renderer for WandB
+- [train_planner.py](train_planner.py) — DDP + WandB training script
+- [configs/hnet_planner_2stage.json](configs/hnet_planner_2stage.json) — Default 2-stage config (`d_model=[512, 768]`, `n_layers=[4, 4]`)

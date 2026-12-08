@@ -6,7 +6,10 @@ import torch.nn.functional as F
 
 from einops import repeat, rearrange
 
-from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+try:
+    from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
+except Exception:
+    mamba_chunk_scan_combined = None
 
 from hnet.modules.utils import get_seq_idx
 

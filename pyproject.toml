@@ -1,7 +1,7 @@
 [project]
 name = "hnet"
-version = "0.0.1"
-description = "H-Net"
+version = "0.1.0"
+description = "H-Net Planner: Hierarchical Delta-H Predictive Tokenizer with SIGReg"
 authors = [
     { name = "Sukjun Hwang", email = "sukjunh@cs.cmu.edu" },
     { name = "Brandon Wang", email = "brandon.wang@cartesia.ai"},
@@ -11,18 +11,28 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 dependencies = [
-    "torch>=2.5.1",
-    "triton>=3.2.0",
-    "mamba_ssm @ git+https://github.com/state-spaces/mamba.git@a6a1dae6efbf804c9944a0c2282b437deb4886d8",
-    "flash_attn==2.8.0.post2",
-    "causal_conv1d @ git+https://github.com/Dao-AILab/causal-conv1d.git@e940ead2fd962c56854455017541384909ca669f",
+    "torch>=2.3.0",
     "einops",
     "optree",
     "regex",
     "omegaconf",
+    "numpy",
+    "datasets",
+    "wandb",
 ]
+
+[project.optional-dependencies]
+cuda-kernels = [
+    "triton>=3.0.0",
+    "mamba_ssm @ git+https://github.com/state-spaces/mamba.git@a6a1dae6efbf804c9944a0c2282b437deb4886d8",
+    "causal_conv1d @ git+https://github.com/Dao-AILab/causal-conv1d.git@e940ead2fd962c56854455017541384909ca669f",
+]
+flash = [
+    "flash_attn==2.8.0.post2",
+]
+
 [project.urls]
-Repository = "https://github.com/goombalab/hnet"
+Repository = "https://github.com/RodrickKamsiyonna/h-net-planner"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -33,8 +43,6 @@ exclude = ["tests*"]
 requires = [
     "setuptools>=61.0.0",
     "wheel",
-    "torch",
     "packaging",
-    "ninja",
 ]
 build-backend = "setuptools.build_meta"
