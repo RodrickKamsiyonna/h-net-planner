@@ -50,6 +50,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sigreg-weight-stage2", type=float, default=None)
     p.add_argument("--sigreg-slices", type=int, default=None)
     p.add_argument("--stage2-loss-weight", type=float, default=None)
+    p.add_argument("--anchor-weight", type=float, default=None, help="Optional current-token anchor weight (default 0.0)")
     p.add_argument("--detach-between-stages", action="store_true", default=False)
     p.add_argument(
         "--mamba-backend",
@@ -312,6 +313,8 @@ def main() -> None:
         config.sigreg_slices = args.sigreg_slices
     if args.stage2_loss_weight is not None:
         config.stage2_loss_weight = args.stage2_loss_weight
+    if args.anchor_weight is not None:
+        config.anchor_weight = args.anchor_weight
     if args.detach_between_stages:
         config.detach_between_stages = True
     if args.mamba_backend == "mamba_ssm":
@@ -457,19 +460,27 @@ def main() -> None:
                 "loss/total": 0.0,
                 "loss/stage1_mse": 0.0,
                 "loss/stage1_sigreg": 0.0,
+                "loss/stage1_anchor": 0.0,
                 "loss/stage1_total": 0.0,
                 "loss/stage2_mse": 0.0,
                 "loss/stage2_sigreg": 0.0,
+                "loss/stage2_anchor": 0.0,
                 "loss/stage2_total": 0.0,
                 "tokenizer/stage1_boundary_rate": 0.0,
                 "tokenizer/stage2_boundary_rate": 0.0,
                 "tokenizer/stage1_compression_ratio": 0.0,
                 "tokenizer/stage2_compression_ratio": 0.0,
                 "tokenizer/stage2_total_compression_ratio": 0.0,
+                "stats/stage1_h_std": 0.0,
+                "stats/stage1_h_norm": 0.0,
                 "stats/stage1_delta_h_std": 0.0,
                 "stats/stage1_delta_h_norm": 0.0,
+                "stats/stage1_cos_sim_adj": 0.0,
+                "stats/stage2_h_std": 0.0,
+                "stats/stage2_h_norm": 0.0,
                 "stats/stage2_delta_h_std": 0.0,
                 "stats/stage2_delta_h_norm": 0.0,
+                "stats/stage2_cos_sim_adj": 0.0,
             }
 
             for micro in range(args.grad_accum_steps):
@@ -506,19 +517,27 @@ def main() -> None:
                 accum_scalars["loss/total"] += float(out.total_loss.item()) * inv_accum
                 accum_scalars["loss/stage1_mse"] += float(out.stage1.mse_loss.item()) * inv_accum
                 accum_scalars["loss/stage1_sigreg"] += float(out.stage1.sigreg_loss.item()) * inv_accum
+                accum_scalars["loss/stage1_anchor"] += float(out.stage1.anchor_loss.item()) * inv_accum
                 accum_scalars["loss/stage1_total"] += float(out.stage1.total_loss.item()) * inv_accum
                 accum_scalars["loss/stage2_mse"] += float(out.stage2.mse_loss.item()) * inv_accum
                 accum_scalars["loss/stage2_sigreg"] += float(out.stage2.sigreg_loss.item()) * inv_accum
+                accum_scalars["loss/stage2_anchor"] += float(out.stage2.anchor_loss.item()) * inv_accum
                 accum_scalars["loss/stage2_total"] += float(out.stage2.total_loss.item()) * inv_accum
                 accum_scalars["tokenizer/stage1_boundary_rate"] += s1_rate * inv_accum
                 accum_scalars["tokenizer/stage2_boundary_rate"] += s2_rate * inv_accum
                 accum_scalars["tokenizer/stage1_compression_ratio"] += s1_comp * inv_accum
                 accum_scalars["tokenizer/stage2_compression_ratio"] += s2_comp * inv_accum
                 accum_scalars["tokenizer/stage2_total_compression_ratio"] += (s1_comp * s2_comp) * inv_accum
+                accum_scalars["stats/stage1_h_std"] += float(out.stage1.h_std.item()) * inv_accum
+                accum_scalars["stats/stage1_h_norm"] += float(out.stage1.h_norm.item()) * inv_accum
                 accum_scalars["stats/stage1_delta_h_std"] += float(out.stage1.delta_h_std.item()) * inv_accum
                 accum_scalars["stats/stage1_delta_h_norm"] += float(out.stage1.delta_h_norm.item()) * inv_accum
+                accum_scalars["stats/stage1_cos_sim_adj"] += float(out.stage1.cos_sim_adj.item()) * inv_accum
+                accum_scalars["stats/stage2_h_std"] += float(out.stage2.h_std.item()) * inv_accum
+                accum_scalars["stats/stage2_h_norm"] += float(out.stage2.h_norm.item()) * inv_accum
                 accum_scalars["stats/stage2_delta_h_std"] += float(out.stage2.delta_h_std.item()) * inv_accum
                 accum_scalars["stats/stage2_delta_h_norm"] += float(out.stage2.delta_h_norm.item()) * inv_accum
+                accum_scalars["stats/stage2_cos_sim_adj"] += float(out.stage2.cos_sim_adj.item()) * inv_accum
 
             if scaler is not None and scaler.is_enabled():
                 scaler.unscale_(optimizer)
@@ -548,10 +567,10 @@ def main() -> None:
                         f"loss {reduced['loss/total']:.4f} | "
                         f"s1(mse={reduced['loss/stage1_mse']:.4f}, sig={reduced['loss/stage1_sigreg']:.4f}, "
                         f"comp={reduced['tokenizer/stage1_compression_ratio']:.2f}x, "
-                        f"std={reduced['stats/stage1_delta_h_std']:.2f}) | "
+                        f"h_std={reduced['stats/stage1_h_std']:.2f}, cos={reduced['stats/stage1_cos_sim_adj']:.2f}) | "
                         f"s2(mse={reduced['loss/stage2_mse']:.4f}, sig={reduced['loss/stage2_sigreg']:.4f}, "
                         f"comp={reduced['tokenizer/stage2_total_compression_ratio']:.2f}x, "
-                        f"std={reduced['stats/stage2_delta_h_std']:.2f}) | "
+                        f"h_std={reduced['stats/stage2_h_std']:.2f}, cos={reduced['stats/stage2_cos_sim_adj']:.2f}) | "
                         f"lr={lr:.2e} | {bytes_per_sec / 1e3:.1f} kB/s"
                     )
                     if wandb_run is not None:

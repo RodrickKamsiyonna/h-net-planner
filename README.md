@@ -12,10 +12,9 @@ Designed for **Kaggle 2× T4 GPUs (DDP + fp16)** with full **Weights & Biases** 
    Each raw UTF-8 byte (`vocab_size = 256`) is embedded and encoded via a residual SwiGLU MLP into a 512-dim vector.
 2. **Stage 1 Mamba-2 Backbone (`4 layers, d = 512`)**:
    Processes packed sequences `(T, 512)` using H-Net's `cu_seqlens` / `seq_idx` convention so states reset cleanly at document boundaries.
-3. **Delta-H Predictor + MSE + SIGReg**:
-   - For every valid internal transition $t$ across all sequences in the batch, the true representation change is $\Delta h_t = h_t - h_{t-1}$.
-   - A predictor MLP predicts $\widehat{\Delta h}_t = P_1(h_{t-1})$ and minimizes per-token MSE $e_t = \frac{1}{D}\|\widehat{\Delta h}_t - \Delta h_t\|_2^2$.
-   - **SIGReg** (Epps-Pulley sketched isotropic Gaussian regularizer, synchronized across DDP ranks) is applied directly to $\Delta h$ to prevent collapse without stop-gradients or momentum encoders.
+3. **Next-State Predictor + MSE + SIGReg**:
+   - For every valid internal transition $t$ across all sequences in the batch, a predictor MLP predicts the next representation directly: $\hat{h}_t = P_1(h_{t-1})$ and minimizes per-token MSE $e_t = \frac{1}{D}\|\hat{h}_t - h_t\|_2^2$.
+   - **SIGReg** (Epps-Pulley sketched isotropic Gaussian regularizer, synchronized across DDP ranks) is applied directly to $h$ to prevent collapse without stop-gradients or momentum encoders.
 4. **MSE-Threshold Boundary Detection**:
    - Position $t$ starts a new section if $e_t \ge \bar{e}$ (the average token MSE being minimized), and continues the current section if $e_t < \bar{e}$ (sequence starts are always boundaries).
 5. **Telescoping Delta-H Pooling (`DeltaHPoolLayer`)**:
@@ -23,7 +22,7 @@ Designed for **Kaggle 2× T4 GPUs (DDP + fp16)** with full **Weights & Biases** 
      $$h_{\text{section}} = h_e - h_{s-1} \quad (\text{with } h_{-1} = 0 \text{ for the first section of a sequence})$$
    - Variable post-pooling sequence lengths across the batch are packed via `next_cu_seqlens` and `seq_idx`, exactly as in H-Net.
 6. **Stage 2 (`512 -> 768`, `4 Mamba-2 layers`)**:
-   - Pooled Stage-1 $\Delta h$ tokens are linearly projected from `512` to `768`, passed through Stage-2 Mamba-2, and trained end-to-end with the same $\Delta h$ MSE + SIGReg loss and Stage-2 boundary detection.
+   - Pooled Stage-1 $\Delta h$ tokens are linearly projected from `512` to `768`, passed through Stage-2 Mamba-2, and trained end-to-end with the same direct $h_k$ MSE + SIGReg on $h$ and Stage-2 boundary detection.
 
 ---
 

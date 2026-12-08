@@ -37,6 +37,7 @@ class HNetPlannerConfig:
     sigreg_weight_stage1: float = 1.0
     sigreg_weight_stage2: float = 1.0
     stage2_loss_weight: float = 1.0
+    anchor_weight: float = 0.0  # Optional current-token anchor (0.0 = disabled)
     detach_between_stages: bool = False
 
     def validate(self) -> None:

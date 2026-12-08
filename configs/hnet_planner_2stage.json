@@ -20,5 +20,6 @@
     "sigreg_weight_stage1": 1.0,
     "sigreg_weight_stage2": 1.0,
     "stage2_loss_weight": 1.0,
+    "anchor_weight": 0.0,
     "detach_between_stages": false
 }
