@@ -8,21 +8,16 @@ Designed for **Kaggle 2× T4 GPUs (DDP + fp16)** with full **Weights & Biases** 
 
 ## Architecture Overview
 
-1. **Stage 1 Byte MLP Encoder (`d = 512`)**:
-   Each raw UTF-8 byte (`vocab_size = 256`) is embedded and encoded via a residual SwiGLU MLP into a 512-dim vector.
-2. **Stage 1 Mamba-2 Backbone (`4 layers, d = 512`)**:
-   Processes packed sequences `(T, 512)` using H-Net's `cu_seqlens` / `seq_idx` convention so states reset cleanly at document boundaries.
-3. **Next-State Predictor + MSE + SIGReg**:
-   - For every valid internal transition $t$ across all sequences in the batch, a predictor MLP predicts the next representation directly: $\hat{h}_t = P_1(h_{t-1})$ and minimizes per-token MSE $e_t = \frac{1}{D}\|\hat{h}_t - h_t\|_2^2$.
-   - **SIGReg** (Epps-Pulley sketched isotropic Gaussian regularizer, synchronized across DDP ranks) is applied directly to $h$ to prevent collapse without stop-gradients or momentum encoders.
-4. **MSE-Threshold Boundary Detection**:
-   - Position $t$ starts a new section if $e_t \ge \bar{e}$ (the average token MSE being minimized), and continues the current section if $e_t < \bar{e}$ (sequence starts are always boundaries).
-5. **Telescoping Delta-H Pooling (`DeltaHPoolLayer`)**:
-   - Each detected section spanning bytes $[s, e]$ is pooled as the Mamba state difference:
-     $$h_{\text{section}} = h_e - h_{s-1} \quad (\text{with } h_{-1} = 0 \text{ for the first section of a sequence})$$
-   - Variable post-pooling sequence lengths across the batch are packed via `next_cu_seqlens` and `seq_idx`, exactly as in H-Net.
-6. **Stage 2 (`512 -> 768`, `4 Mamba-2 layers`)**:
-   - Pooled Stage-1 $\Delta h$ tokens are linearly projected from `512` to `768`, passed through Stage-2 Mamba-2, and trained end-to-end with the same direct $h_k$ MSE + SIGReg on $h$ and Stage-2 boundary detection.
+1. **Stage 1 Byte Encoder (`d = 512`) + SIGReg**:
+   Each raw UTF-8 byte (`vocab_size = 256`) is encoded independently via an embedding + residual SwiGLU MLP into $z^{(1)}_t \in \mathbb{R}^{512}$. **SIGReg** ([arXiv:2511.08544](https://arxiv.org/abs/2511.08544)) is applied directly on the encoder representations $z^{(1)}$ to prevent collapse.
+2. **Stage 1 Mamba-2 + Next-Byte Representation Predictor**:
+   Mamba-2 (`4 layers, d = 512`) processes packed sequences `(T, 512)` using H-Net's `cu_seqlens` / `seq_idx` convention. A predictor MLP predicts the **next byte's encoder representation** $z^{(1)}_t$ from $h^{(1)}_{t-1}$ via per-token MSE $e_t = \frac{1}{D}\|\hat{z}^{(1)}_t - z^{(1)}_t\|_2^2$. Because $z^{(1)}_t$ is context-free, Mamba cannot cheat with a temporal rotation/oscillator shortcut.
+3. **MSE-Threshold Boundary Detection**:
+   Position $t$ starts a new section if $e_t \ge \bar{e}$ (the average token MSE being minimized), and continues the current section if $e_t < \bar{e}$ (sequence starts are always boundaries).
+4. **Position-Aware Intra-Boundary Combiner + Stage 2 Encoder (`512 → 768`) + SIGReg**:
+   Combines **only the Stage-1 encoder outputs $z^{(1)}$** strictly within each boundary $[s, e]$ (never Mamba states, so Stage 2 targets remain strictly context-free!). Uses **dual start/end RoPE** (forward position `rel_pos` on half the channels + reverse position `rev_pos` on the other half) → per-token SwiGLU → **learned segment attention pooling + length-scaled sum pooling** (`sum / sqrt(len)`) → Stage-2 Encoder MLP (`768`), preserving exact token order and section length. **SIGReg** is applied directly on $z^{(2)}$.
+5. **Stage 2 Mamba-2 (`4 layers, d = 768`) + Next-Section Predictor**:
+   Processes the variable-length packed $z^{(2)}$ sequences (`next_cu_seqlens` / `seq_idx`) and predicts the next section's encoder representation $z^{(2)}_k$ from $h^{(2)}_{k-1}$ via MSE to produce Stage-2 boundaries.
 
 ---
 

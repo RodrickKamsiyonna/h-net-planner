@@ -3,6 +3,7 @@
     "d_model": [512, 768],
     "n_layers": [4, 4],
     "byte_encoder_mult": 2,
+    "stage2_encoder_mult": 2,
     "predictor_mult": 1,
     "ssm_cfg": {
         "d_conv": 4,
@@ -17,9 +18,9 @@
     "sigreg_t_max": 3.0,
     "sigreg_scale_by_n": false,
     "sigreg_slice_chunk_size": 128,
-    "sigreg_weight_stage1": 1.0,
-    "sigreg_weight_stage2": 1.0,
+    "sigreg_weight_stage1": 5.0,
+    "sigreg_weight_stage2": 5.0,
     "stage2_loss_weight": 1.0,
-    "anchor_weight": 0.0,
-    "detach_between_stages": false
+    "detach_between_stages": false,
+    "detach_targets": false
 }

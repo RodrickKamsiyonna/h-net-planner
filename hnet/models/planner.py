@@ -1,19 +1,23 @@
 """
-H-Net Planner: 2-Stage Predictive Tokenizer with SIGReg (arXiv:2511.08544).
+H-Net Planner: 2-Stage Hierarchical Predictive Tokenizer with SIGReg (arXiv:2511.08544).
 
-Architecture:
-  1. ByteMLPEncoder: encodes each raw byte (0..255) into a d_model[0] (512) vector.
-  2. Stage 1 Mamba-2 stack (packed mode with cu_seqlens / seq_idx): produces h^(1)_t.
-  3. Stage 1 Predictor: predicts next representation h^(1)_t directly from h^(1)_{t-1} via MSE.
-     SIGReg is applied directly on h^(1) to prevent representation collapse.
-  4. Boundary Detection: position t starts a new section if MSE_t >= mean(MSE)
-     (and always at the first token of each sequence).
-  5. DeltaHPoolLayer: pools each section [s, e] as the change in h across the section:
-         h_section = h^(1)_e - h^(1)_{s-1}
-     (with h^(1)_{-1} = 0 for the first section of a sequence) and packs the resulting
-     variable-length section sequences via `cu_seqlens` just like H-Net.
-  6. Projection (512 -> 768) -> Stage 2 Mamba-2 stack -> Stage 2 Predictor (predicts h^(2)_k
-     directly from h^(2)_{k-1}) + SIGReg on h^(2) + Stage 2 boundary detection.
+Architecture (context-free encoder targets -> no temporal oscillator/shortcut):
+  1. Stage 1 Byte Encoder: encodes each byte x_t independently into z^(1)_t (d=512).
+     SIGReg is applied directly on z^(1).
+  2. Stage 1 Mamba-2 + Predictor: Mamba processes z^(1) in packed mode (cu_seqlens/seq_idx)
+     to produce causal context h^(1), and Predictor(h^(1)_{t-1}) predicts the NEXT byte's
+     encoder representation z^(1)_t via MSE.
+  3. Stage 1 Boundary Detection: position t starts a new section iff MSE_t >= mean(MSE)
+     (plus sequence starts are always boundaries).
+  4. Position-Aware Intra-Boundary Combiner + Stage 2 Encoder:
+     Combines ONLY the Stage-1 encoder outputs z^(1) strictly within each boundary [s, e]
+     using dual start/end Rotary Positional Binding (RoPE) + nonlinear SwiGLU + learned
+     segment attention & scaled-sum pooling, then encodes to z^(2)_k (d=768).
+     SIGReg is applied directly on z^(2).
+  5. Stage 2 Mamba-2 + Predictor: Mamba processes packed variable-length z^(2) sequences
+     (with next_cu_seqlens / seq_idx, matching H-Net) to produce h^(2), and
+     Predictor(h^(2)_{k-1}) predicts the NEXT section's encoder representation z^(2)_k
+     via MSE, producing Stage 2 boundaries.
 """
 
 from dataclasses import dataclass
@@ -33,21 +37,19 @@ from hnet.modules.utils import get_seq_idx
 
 @dataclass
 class StageOutput:
-    hidden_states: torch.Tensor        # (T, D)
+    encoder_states: torch.Tensor       # (T, D) context-free encoder representations z
+    mamba_states: torch.Tensor         # (T, D) causal Mamba hidden states h
     cu_seqlens: torch.Tensor           # (B + 1,)
     max_seqlen: int
     mse_loss: torch.Tensor             # scalar (fp32)
     sigreg_loss: torch.Tensor          # scalar (fp32)
-    anchor_loss: torch.Tensor          # scalar (fp32, 0 when anchor_weight == 0)
     total_loss: torch.Tensor           # scalar (fp32)
     token_mse: torch.Tensor            # (T,) detached fp32 per-token MSE (0 at seq starts)
     boundary_mask: torch.Tensor        # (T,) bool (True where new section starts)
     boundary_rate: torch.Tensor        # scalar float
-    h_std: torch.Tensor                # scalar float (SIGReg target diagnostic, ~1.0)
-    h_norm: torch.Tensor               # scalar float (mean L2 norm of h)
-    delta_h_std: torch.Tensor          # scalar float (std of h_t - h_{t-1}, slow-drift diagnostic)
-    delta_h_norm: torch.Tensor         # scalar float (mean L2 norm of h_t - h_{t-1})
-    cos_sim_adj: torch.Tensor          # scalar float (mean cosine sim between h_t and h_{t-1})
+    z_std: torch.Tensor                # scalar float (SIGReg target diagnostic on encoder output z)
+    z_norm: torch.Tensor               # scalar float (mean L2 norm of z)
+    cos_sim_adj: torch.Tensor          # scalar float (mean cosine sim between z_t and z_{t-1})
 
 
 @dataclass
@@ -58,7 +60,7 @@ class HNetPlannerOutput:
 
 
 class ByteMLPEncoder(nn.Module):
-    """Encodes each byte ID into a d_model vector using an embedding + residual MLP."""
+    """Encodes each byte ID independently into a d_model vector (embedding + residual MLP)."""
 
     def __init__(
         self,
@@ -85,8 +87,8 @@ class ByteMLPEncoder(nn.Module):
         return x + self.mlp(self.norm(x))
 
 
-class NextStatePredictor(nn.Module):
-    """Predicts next-step representation h_t directly from h_{t-1}."""
+class NextTokenPredictor(nn.Module):
+    """Predicts next token's encoder representation z_t from causal Mamba state h_{t-1}."""
 
     def __init__(
         self,
@@ -105,10 +107,6 @@ class NextStatePredictor(nn.Module):
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         return self.fc2(self.act(self.fc1(self.norm(h))))
-
-
-# Backwards-compatible alias
-DeltaHPredictor = NextStatePredictor
 
 
 class MambaBackbone(nn.Module):
@@ -147,13 +145,6 @@ class MambaBackbone(nn.Module):
         self.rmsnorm = RMSNorm(d_model, eps=1e-5, **factory_kwargs)
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            hidden_states: Packed tensor of shape (T, D).
-            cu_seqlens: Cumulative sequence lengths of shape (B + 1,).
-        Returns:
-            Packed tensor of shape (T, D).
-        """
         seq_idx = get_seq_idx(cu_seqlens, device=hidden_states.device)
         mixer_kwargs = {"seq_idx": seq_idx}
 
@@ -167,78 +158,176 @@ class MambaBackbone(nn.Module):
         return h.squeeze(0)
 
 
-class DeltaHPoolLayer(nn.Module):
+def _apply_rotary_1d(x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor) -> torch.Tensor:
     """
-    Pools each detected section [s, e] as the telescoping Mamba hidden-state difference:
-        h_section = h[e] - h[s - 1]
-    where s is the start token of the section, e is the end token of the section, and
-    h[-1] = 0 for the first section of each sequence.
+    Applies 1D Rotary Positional Embedding (RoPE) to x of shape (T, D_half) using
+    integer positions (T,) and inverse frequencies (D_half // 2,).
+    """
+    angles = positions.float().unsqueeze(-1) * inv_freq.unsqueeze(0)  # (T, D_half // 2)
+    cos = torch.cos(angles).to(x.dtype)
+    sin = torch.sin(angles).to(x.dtype)
+    x_even = x[..., 0::2]
+    x_odd = x[..., 1::2]
+    out_even = x_even * cos - x_odd * sin
+    out_odd = x_even * sin + x_odd * cos
+    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
 
-    Handles variable post-pooling sequence lengths across the batch using H-Net's
-    packed `cu_seqlens` representation.
+
+class PositionAwareBoundaryEncoder(nn.Module):
     """
+    Combines all Stage-1 ENCODER outputs z^(1) strictly within each detected boundary
+    [s, e] into a single Stage-2 token representation z^(2) while preserving exact
+    token order and length information:
+
+      1. Compute within-section forward position `rel_pos` (0, 1, ..., L-1) and
+         reverse position `rev_pos` (L-1, ..., 1, 0) for every token.
+      2. Bind positions multiplicatively via dual RoPE (forward RoPE on first half
+         of channels, reverse RoPE on second half) so order ("cat" vs "act") and
+         prefix/suffix positions are preserved with zero cross-boundary leakage.
+      3. Apply a per-token nonlinear SwiGLU mixer so position-bound features interact
+         nonlinearly before aggregation.
+      4. Aggregate tokens within each boundary via BOTH learned segment attention
+         pooling AND length-scaled sum pooling (`sum / sqrt(len)`), preserving
+         token-count distinctions ("a" vs "aa").
+      5. Project (2 * d_in -> d_out) and apply a residual Stage-2 Encoder MLP.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_out: int,
+        encoder_mult: int = 2,
+        rope_base: float = 10000.0,
+        device=None,
+        dtype=None,
+    ) -> None:
+        super().__init__()
+        assert d_in % 4 == 0, f"d_in ({d_in}) must be divisible by 4 for dual RoPE"
+        factory_kwargs = {"device": device, "dtype": dtype}
+        self.d_in = d_in
+        self.d_out = d_out
+
+        # Inverse frequencies for dual RoPE (each half has d_in // 2 dims -> d_in // 4 pairs)
+        inv_freq = 1.0 / (
+            rope_base ** (torch.arange(0, d_in // 2, 2, device=device, dtype=torch.float32) / (d_in // 2))
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+        # Per-token position-bound nonlinear feature mixer (strictly per-token, zero cross-boundary leakage)
+        self.pre_norm = RMSNorm(d_in, eps=1e-5, **factory_kwargs)
+        self.token_mlp = SwiGLU(
+            d_in,
+            d_intermediate=d_in * 2,
+            bias=False,
+            multiple_of=64,
+            **factory_kwargs,
+        )
+
+        # Learned attention-pooling scorer within each boundary
+        self.attn_score = nn.Linear(d_in, 1, bias=True, **factory_kwargs)
+
+        # Combine [attn_pool, scaled_sum_pool] -> Stage-2 dimension + Stage-2 Encoder MLP
+        self.combine_proj = nn.Linear(2 * d_in, d_out, bias=True, **factory_kwargs)
+        self.enc_norm = RMSNorm(d_out, eps=1e-5, **factory_kwargs)
+        self.enc_mlp = SwiGLU(
+            d_out,
+            d_intermediate=d_out * encoder_mult,
+            bias=False,
+            multiple_of=64,
+            **factory_kwargs,
+        )
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        z_in: torch.Tensor,
         boundary_mask: torch.Tensor,
         cu_seqlens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
         """
         Args:
-            hidden_states: (T, D) packed Mamba outputs.
+            z_in: (T, d_in) packed Stage-1 encoder representations (NOT Mamba states).
             boundary_mask: (T,) bool mask; True at start of every section (and every sequence start).
             cu_seqlens: (B + 1,) int/long cumulative sequence lengths.
 
         Returns:
-            pooled_delta_h: (T_next, D) pooled section representations.
-            next_cu_seqlens: (B + 1,) cumulative sequence lengths after pooling.
+            z_out: (T_next, d_out) packed Stage-2 encoder representations.
+            next_cu_seqlens: (B + 1,) cumulative sequence lengths after combining.
             next_max_seqlen: int maximum section count in the batch.
         """
-        T = hidden_states.shape[0]
-        device = hidden_states.device
+        T, D = z_in.shape
+        device = z_in.device
 
-        # A section ends at t iff (t + 1) starts a new section (or a new sequence), or t == T - 1.
-        # Because boundary_mask[cu_seqlens[1:-1]] is guaranteed True, the last token of every
-        # sequence is automatically marked as a section end.
-        end_mask = torch.zeros(T, dtype=torch.bool, device=device)
-        if T > 1:
-            end_mask[:-1] = boundary_mask[1:]
-        end_mask[-1] = True
+        # Map each token to its section ID in [0, T_next - 1]
+        section_id = boundary_mask.cumsum(dim=0) - 1  # (T,)
+        section_starts = torch.nonzero(boundary_mask, as_tuple=False).squeeze(-1)  # (T_next,)
+        T_next = int(section_starts.shape[0])
 
-        h_ends = hidden_states[end_mask]  # (T_next, D)
+        # Compute section lengths and next_cu_seqlens (exact H-Net packed convention)
+        section_ends = torch.cat(
+            [section_starts[1:], torch.tensor([T], device=device, dtype=torch.long)],
+            dim=0,
+        )
+        section_lens = section_ends - section_starts  # (T_next,) >= 1
+
         next_cu_seqlens = F.pad(
-            end_mask.cumsum(dim=0)[cu_seqlens[1:] - 1],
+            boundary_mask.cumsum(dim=0)[cu_seqlens[1:] - 1],
             (1, 0),
         )
         next_max_seqlen = int((next_cu_seqlens[1:] - next_cu_seqlens[:-1]).max().item())
 
-        # Byte just before start byte of section k is the end byte of section (k - 1),
-        # except for the first section of each sequence where it is zeros.
-        T_next = h_ends.shape[0]
-        if T_next > 1:
-            h_prev_shifted = torch.cat([torch.zeros_like(h_ends[:1]), h_ends[:-1]], dim=0)
-        else:
-            h_prev_shifted = torch.zeros_like(h_ends)
+        # Within-section forward & reverse positions (strictly local to each boundary)
+        token_idx = torch.arange(T, device=device, dtype=torch.long)
+        rel_pos = token_idx - section_starts[section_id]                      # 0, 1, ..., L_k - 1
+        rev_pos = (section_lens[section_id] - 1) - rel_pos                    # L_k - 1, ..., 1, 0
 
-        next_is_seq_start = torch.zeros(T_next, dtype=torch.bool, device=device)
-        next_is_seq_start[next_cu_seqlens[:-1]] = True
-
-        h_prev = torch.where(
-            next_is_seq_start.unsqueeze(-1),
-            torch.zeros_like(h_prev_shifted),
-            h_prev_shifted,
+        # Dual RoPE position binding on z_in
+        inv_freq = self.inv_freq.to(device=device)
+        z_fwd, z_bwd = z_in.chunk(2, dim=-1)
+        z_pos = torch.cat(
+            [
+                _apply_rotary_1d(z_fwd, rel_pos, inv_freq),
+                _apply_rotary_1d(z_bwd, rev_pos, inv_freq),
+            ],
+            dim=-1,
         )
-        pooled_delta_h = h_ends - h_prev
 
-        return pooled_delta_h, next_cu_seqlens, next_max_seqlen
+        # Nonlinear per-token transform so order-bound features mix before pooling
+        u = z_pos + self.token_mlp(self.pre_norm(z_pos))  # (T, D)
+
+        # Numerically stable segment attention pooling in fp32 (out-of-place index_add for autograd)
+        scores = self.attn_score(u).squeeze(-1).float()  # (T,)
+        sec_max = torch.full((T_next,), -1e9, device=device, dtype=torch.float32)
+        sec_max.scatter_reduce_(0, section_id, scores.detach(), reduce="amax", include_self=True)
+        exp_scores = torch.exp(scores - sec_max[section_id])
+        sec_sum_exp = torch.zeros(T_next, device=device, dtype=torch.float32).index_add(
+            0, section_id, exp_scores
+        )
+        attn_weights = exp_scores / sec_sum_exp[section_id].clamp(min=1e-8)
+
+        u_fp32 = u.float()
+        attn_pool = torch.zeros(T_next, D, device=device, dtype=torch.float32).index_add(
+            0, section_id, u_fp32 * attn_weights.unsqueeze(-1)
+        )
+        sum_pool = torch.zeros(T_next, D, device=device, dtype=torch.float32).index_add(
+            0, section_id, u_fp32
+        )
+        scaled_sum_pool = sum_pool / section_lens.float().clamp(min=1.0).sqrt().unsqueeze(-1)
+
+        # Combine pooled features and run Stage-2 Encoder MLP
+        combined = torch.cat([attn_pool, scaled_sum_pool], dim=-1).to(z_in.dtype)  # (T_next, 2 * D)
+        proj = self.combine_proj(combined)
+        z_out = proj + self.enc_mlp(self.enc_norm(proj))
+
+        return z_out, next_cu_seqlens, next_max_seqlen
 
 
 class HNetPlannerStage(nn.Module):
     """
-    One hierarchical stage:
-      Mamba-2 backbone -> Predictor(h_{t-1}) predicts h_t directly (MSE)
-      -> SIGReg applied on h -> MSE-threshold boundary detection.
+    One hierarchical JEPA stage:
+      - Applies SIGReg on the context-free encoder representations `z`.
+      - Runs Mamba-2 on `z` to produce causal context `h`.
+      - Predicts the NEXT token's encoder representation `z_t` from `h_{t-1}` via MSE.
+      - Marks a boundary at `t` iff per-token MSE `e_t >= mean(e)` (plus sequence starts).
     """
 
     def __init__(
@@ -252,9 +341,8 @@ class HNetPlannerStage(nn.Module):
         sigreg_t_max: float = 3.0,
         sigreg_scale_by_n: bool = False,
         sigreg_slice_chunk_size: int = 128,
-        sigreg_weight: float = 1.0,
-        anchor_weight: float = 0.0,
-        anchor_vocab_size: Optional[int] = None,
+        sigreg_weight: float = 5.0,
+        detach_targets: bool = False,
         device=None,
         dtype=None,
     ) -> None:
@@ -262,8 +350,7 @@ class HNetPlannerStage(nn.Module):
         factory_kwargs = {"device": device, "dtype": dtype}
         self.d_model = d_model
         self.sigreg_weight = sigreg_weight
-        self.anchor_weight = anchor_weight
-        self.anchor_vocab_size = anchor_vocab_size
+        self.detach_targets = detach_targets
 
         self.backbone = MambaBackbone(
             d_model=d_model,
@@ -271,7 +358,7 @@ class HNetPlannerStage(nn.Module):
             ssm_cfg=ssm_cfg,
             **factory_kwargs,
         )
-        self.predictor = NextStatePredictor(
+        self.predictor = NextTokenPredictor(
             d_model=d_model,
             mult=predictor_mult,
             **factory_kwargs,
@@ -284,32 +371,23 @@ class HNetPlannerStage(nn.Module):
             slice_chunk_size=sigreg_slice_chunk_size,
         )
 
-        # Optional linear current-token anchor (only instantiated when anchor_weight > 0
-        # so DDP has zero unused parameters when disabled).
-        if anchor_weight > 0.0:
-            if anchor_vocab_size is not None:
-                self.anchor_head = nn.Linear(d_model, anchor_vocab_size, bias=True, **factory_kwargs)
-            else:
-                self.anchor_head = nn.Linear(d_model, d_model, bias=True, **factory_kwargs)
-        else:
-            self.anchor_head = None
-
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        z: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
-        anchor_target: Optional[torch.Tensor] = None,
     ) -> StageOutput:
-        h = self.backbone(hidden_states, cu_seqlens=cu_seqlens)  # (T, D)
-        T, D = h.shape
-        device = h.device
+        T, D = z.shape
+        device = z.device
 
-        # SIGReg applied directly on Mamba representations h to prevent collapse
-        sigreg_loss = self.sigreg(h)
+        # SIGReg applied on the ENCODER representations z (prevents representation collapse)
+        sigreg_loss = self.sigreg(z)
+
+        # Causal Mamba processes z -> hidden states h
+        h = self.backbone(z, cu_seqlens=cu_seqlens)  # (T, D)
 
         # Sequence starts have no previous token in the same sequence; all other tokens
-        # across all sequences in the batch are included in MSE(pred(h_{t-1}), h_t).
+        # across all sequences in the batch are predicted from h_{t-1} against z_t.
         is_seq_start = torch.zeros(T, dtype=torch.bool, device=device)
         is_seq_start[cu_seqlens[:-1]] = True
         valid_mask = ~is_seq_start
@@ -320,11 +398,11 @@ class HNetPlannerStage(nn.Module):
 
         if valid_idx.numel() > 0:
             h_prev = h[valid_idx - 1]
-            h_curr = h[valid_idx]
-            pred_h = self.predictor(h_prev)
+            z_target = z[valid_idx].detach() if self.detach_targets else z[valid_idx]
+            pred_z = self.predictor(h_prev)
 
-            # Per-token MSE predicting h_t directly from h_{t-1} (in fp32 for T4 stability)
-            per_token_mse = (pred_h.float() - h_curr.float()).square().mean(dim=-1)
+            # Per-token MSE predicting next encoder representation z_t (in fp32 for T4 stability)
+            per_token_mse = (pred_z.float() - z_target.float()).square().mean(dim=-1)
             mse_loss = per_token_mse.mean()
 
             # Boundary detection: e_t >= average token MSE -> boundary, else no boundary
@@ -334,66 +412,46 @@ class HNetPlannerStage(nn.Module):
             boundary_mask[valid_idx] = per_token_mse_det >= threshold
 
             with torch.no_grad():
-                h_f = h.float()
-                h_std = h_f.std()
-                h_norm = h_f.norm(dim=-1).mean()
-                delta_h_f = (h_curr - h_prev).float()
-                delta_h_std = delta_h_f.std()
-                delta_h_norm = delta_h_f.norm(dim=-1).mean()
-                cos_sim_adj = F.cosine_similarity(h_curr.float(), h_prev.float(), dim=-1).mean()
+                z_f = z.float()
+                z_std = z_f.std()
+                z_norm = z_f.norm(dim=-1).mean()
+                cos_sim_adj = F.cosine_similarity(
+                    z[valid_idx].float(), z[valid_idx - 1].float(), dim=-1
+                ).mean()
         else:
-            # Degenerate case where every sequence in the batch has length 1:
-            # keep predictor connected to loss graph so DDP never sees unused params.
+            # Degenerate case where every sequence has length 1:
+            # keep predictor & backbone in graph so DDP never sees unused params.
             dummy_pred = self.predictor(h)
             mse_loss = (dummy_pred.float().sum() + h.float().sum()) * 0.0
             with torch.no_grad():
-                h_f = h.float()
-                h_std = h_f.std() if T > 1 else torch.zeros((), device=device, dtype=torch.float32)
-                h_norm = h_f.norm(dim=-1).mean()
-            delta_h_std = torch.zeros((), device=device, dtype=torch.float32)
-            delta_h_norm = torch.zeros((), device=device, dtype=torch.float32)
+                z_f = z.float()
+                z_std = z_f.std() if T > 1 else torch.zeros((), device=device, dtype=torch.float32)
+                z_norm = z_f.norm(dim=-1).mean()
             cos_sim_adj = torch.zeros((), device=device, dtype=torch.float32)
 
-        # Optional current-token anchor to prevent input-ignoring / slow-drift shortcuts
-        if self.anchor_head is not None and anchor_target is not None:
-            if self.anchor_vocab_size is not None:
-                logits = self.anchor_head(h).float()
-                anchor_loss = F.cross_entropy(logits, anchor_target.long())
-            else:
-                recon = self.anchor_head(h).float()
-                anchor_loss = (recon - anchor_target.detach().float()).square().mean()
-        else:
-            anchor_loss = torch.zeros((), device=device, dtype=torch.float32)
-
-        total_loss = (
-            mse_loss
-            + self.sigreg_weight * sigreg_loss
-            + self.anchor_weight * anchor_loss
-        )
+        total_loss = mse_loss + self.sigreg_weight * sigreg_loss
         boundary_rate = boundary_mask.float().mean().detach()
 
         return StageOutput(
-            hidden_states=h,
+            encoder_states=z,
+            mamba_states=h,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             mse_loss=mse_loss,
             sigreg_loss=sigreg_loss,
-            anchor_loss=anchor_loss,
             total_loss=total_loss,
             token_mse=token_mse,
             boundary_mask=boundary_mask,
             boundary_rate=boundary_rate,
-            h_std=h_std,
-            h_norm=h_norm,
-            delta_h_std=delta_h_std,
-            delta_h_norm=delta_h_norm,
+            z_std=z_std,
+            z_norm=z_norm,
             cos_sim_adj=cos_sim_adj,
         )
 
 
 class HNetPlanner(nn.Module):
     """
-    2-stage H-Net-inspired predictive tokenizer.
+    2-stage H-Net-inspired hierarchical JEPA predictive tokenizer.
     """
 
     def __init__(
@@ -418,7 +476,7 @@ class HNetPlanner(nn.Module):
             "use_mamba_ssm": config.ssm_cfg.use_mamba_ssm,
         }
 
-        # Stage 1: Byte MLP Encoder -> Mamba-2 -> Predictor (h_t) + SIGReg (h)
+        # Stage 1: Byte Encoder -> SIGReg(z_1) -> Mamba-2 -> Predictor(h_1 -> next z_1)
         self.byte_encoder = ByteMLPEncoder(
             vocab_size=config.vocab_size,
             d_model=d1,
@@ -436,16 +494,19 @@ class HNetPlanner(nn.Module):
             sigreg_scale_by_n=config.sigreg_scale_by_n,
             sigreg_slice_chunk_size=config.sigreg_slice_chunk_size,
             sigreg_weight=config.sigreg_weight_stage1,
-            anchor_weight=config.anchor_weight,
-            anchor_vocab_size=config.vocab_size,
+            detach_targets=config.detach_targets,
             **factory_kwargs,
         )
 
-        # Delta-H Pooling across detected word sections + Stage 2 Projection (d1 -> d2)
-        self.pool_layer = DeltaHPoolLayer()
-        self.stage2_proj = nn.Linear(d1, d2, bias=True, **factory_kwargs)
+        # Position-aware intra-boundary combiner + Stage-2 Encoder (combines z_1, NOT h_1!)
+        self.stage2_encoder = PositionAwareBoundaryEncoder(
+            d_in=d1,
+            d_out=d2,
+            encoder_mult=config.stage2_encoder_mult,
+            **factory_kwargs,
+        )
 
-        # Stage 2: Mamba-2 -> Predictor (h_k) + SIGReg (h)
+        # Stage 2: SIGReg(z_2) -> Mamba-2 -> Predictor(h_2 -> next z_2)
         self.stage2 = HNetPlannerStage(
             d_model=d2,
             n_layers=n2,
@@ -457,15 +518,14 @@ class HNetPlanner(nn.Module):
             sigreg_scale_by_n=config.sigreg_scale_by_n,
             sigreg_slice_chunk_size=config.sigreg_slice_chunk_size,
             sigreg_weight=config.sigreg_weight_stage2,
-            anchor_weight=config.anchor_weight,
-            anchor_vocab_size=None,
+            detach_targets=config.detach_targets,
             **factory_kwargs,
         )
 
         self.init_weights()
 
     def init_weights(self, initializer_range: float = 0.02) -> None:
-        nn.init.normal_(self.byte_encoder.embedding.weight, mean=0.0, std=0.5)
+        nn.init.normal_(self.byte_encoder.embedding.weight, mean=0.0, std=1.0)
         for name, m in self.named_modules():
             if isinstance(m, nn.Linear):
                 if getattr(m.weight, "_no_reinit", False):
@@ -494,44 +554,33 @@ class HNetPlanner(nn.Module):
         """
         if input_ids.dim() == 2:
             B, L = input_ids.shape
-            flat_ids = input_ids.reshape(B * L)
-            x = self.byte_encoder(input_ids).reshape(B * L, -1)
+            z1 = self.byte_encoder(input_ids).reshape(B * L, -1)
             cu_seqlens = torch.arange(B + 1, device=input_ids.device, dtype=torch.long) * L
             max_seqlen = L
         elif input_ids.dim() == 1:
             assert cu_seqlens is not None, "cu_seqlens required for 1D packed input_ids"
-            flat_ids = input_ids
-            x = self.byte_encoder(input_ids)
+            z1 = self.byte_encoder(input_ids)
             cu_seqlens = cu_seqlens.to(device=input_ids.device, dtype=torch.long)
             max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
         else:
             raise ValueError(f"Expected 1D or 2D input_ids, got shape {input_ids.shape}")
 
-        # Stage 1: Byte-level Mamba + Direct h_t MSE + SIGReg(h) + Boundary Detection
-        stage1_out = self.stage1(
-            x,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            anchor_target=flat_ids,
-        )
+        # Stage 1: SIGReg(z1) + Mamba(z1) -> predict next z1 + MSE-threshold boundaries
+        stage1_out = self.stage1(z1, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
 
-        # Delta-H Pooling across detected Stage 1 sections -> variable-length packed sequences
-        pooled_delta_h, stage2_cu_seqlens, stage2_max_seqlen = self.pool_layer(
-            stage1_out.hidden_states,
+        # Combine Stage-1 ENCODER outputs z1 strictly within each boundary -> Stage-2 Encoder -> z2
+        z1_for_stage2 = z1.detach() if self.config.detach_between_stages else z1
+        z2, stage2_cu_seqlens, stage2_max_seqlen = self.stage2_encoder(
+            z1_for_stage2,
             stage1_out.boundary_mask,
             cu_seqlens=cu_seqlens,
         )
 
-        # Project Stage 1 pooled word deltas to Stage 2 dimension (512 -> 768)
-        stage2_in = pooled_delta_h.detach() if self.config.detach_between_stages else pooled_delta_h
-        stage2_in = self.stage2_proj(stage2_in)
-
-        # Stage 2: Section-level Mamba + Direct h_k MSE + SIGReg(h) + Stage 2 Boundaries
+        # Stage 2: SIGReg(z2) + Mamba(z2) -> predict next z2 + Stage-2 boundaries
         stage2_out = self.stage2(
-            stage2_in,
+            z2,
             cu_seqlens=stage2_cu_seqlens,
             max_seqlen=stage2_max_seqlen,
-            anchor_target=stage2_in,
         )
 
         total_loss = stage1_out.total_loss + self.config.stage2_loss_weight * stage2_out.total_loss

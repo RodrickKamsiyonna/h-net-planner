@@ -11,9 +11,8 @@ from .hnet import HNet
 from .mixer_seq import HNetForCausalLM
 from .planner import (
     ByteMLPEncoder,
-    DeltaHPredictor,
-    NextStatePredictor,
-    DeltaHPoolLayer,
+    NextTokenPredictor,
+    PositionAwareBoundaryEncoder,
     HNetPlannerStage,
     HNetPlanner,
     HNetPlannerOutput,
