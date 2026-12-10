@@ -2,99 +2,143 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 
-from flash_attn import (
-    flash_attn_kvpacked_func,
-    flash_attn_qkvpacked_func,
-    flash_attn_varlen_kvpacked_func,
-    flash_attn_varlen_qkvpacked_func,
-    flash_attn_with_kvcache,
-)
+try:
+    from flash_attn import (
+        flash_attn_kvpacked_func,
+        flash_attn_qkvpacked_func,
+        flash_attn_varlen_kvpacked_func,
+        flash_attn_varlen_qkvpacked_func,
+        flash_attn_with_kvcache,
+    )
+    HAS_FLASH_ATTN = True
+except Exception:
+    flash_attn_kvpacked_func = None
+    flash_attn_qkvpacked_func = None
+    flash_attn_varlen_kvpacked_func = None
+    flash_attn_varlen_qkvpacked_func = None
+    flash_attn_with_kvcache = None
+    HAS_FLASH_ATTN = False
 
 from .rotary import RotaryEmbedding
 
 
-class FlashCausalSelfAttention(nn.Module):
-    """Implement the scaled dot product attention with softmax.
-    Arguments
-    ---------
-        softmax_scale: The temperature to use for the softmax attention.
-                      (default: 1/sqrt(d_keys) where d_keys is computed at
-                      runtime)
+def _sdpa_causal(q, k, v, softmax_scale=None, window_size=-1):
     """
+    Pure-PyTorch / fused SDPA causal attention fallback (T4/A100/CPU safe).
+    q, k, v: (B, H, S_q, D) / (B, H, S_k, D)
+    Returns: (B, S_q, H, D)
+    """
+    Sq, Sk = q.shape[2], k.shape[2]
+    if isinstance(window_size, (tuple, list)):
+        win = window_size[0]
+    else:
+        win = window_size
+
+    if win is not None and win >= 0:
+        row = torch.arange(Sq, device=q.device).unsqueeze(1) + (Sk - Sq)
+        col = torch.arange(Sk, device=q.device).unsqueeze(0)
+        mask = (col <= row) & ((row - col) <= win)
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, scale=softmax_scale
+        )
+    elif Sq == Sk:
+        out = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True, scale=softmax_scale
+        )
+    else:
+        row = torch.arange(Sq, device=q.device).unsqueeze(1) + (Sk - Sq)
+        col = torch.arange(Sk, device=q.device).unsqueeze(0)
+        mask = col <= row
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, scale=softmax_scale
+        )
+    return out.transpose(1, 2).contiguous()
+
+
+class FlashCausalSelfAttention(nn.Module):
+    """Implement the scaled dot product attention with softmax (FlashAttn + SDPA fallback)."""
 
     def __init__(
         self,
         softmax_scale=None,
-        window_size=(-1, -1),
+        window_size=-1,
     ):
         super().__init__()
-        assert (
-            flash_attn_varlen_qkvpacked_func is not None
-        ), "FlashAttention is not installed"
         self.softmax_scale = softmax_scale
         self.window_size = window_size
 
     def forward(self, qkv, cu_seqlens=None, max_seqlen=None):
-        """Implements the multihead softmax attention.
-        Arguments
-        ---------
-            qkv: The tensor containing the query, key, and value.
-                If cu_seqlens is None and max_seqlen is None, then qkv has shape (B, S, 3, H, D).
-                If cu_seqlens is not None and max_seqlen is not None, then qkv has shape
-                (total, 3, H, D), where total is the sum of the sequence lengths in the batch.
-            cu_seqlens: (batch_size + 1,), dtype torch.int32. The cumulative sequence lengths
-                of the sequences in the batch, used to index into qkv.
-            max_seqlen: int. Maximum sequence length in the batch.
-        Returns:
-        --------
-            out: (total, H, D) if cu_seqlens is not None and max_seqlen is not None,
-                else (B, S, H, D).
         """
-        assert qkv.dtype in [torch.float16, torch.bfloat16]
-        assert qkv.is_cuda
+        qkv: (B, S, 3, H, D) if cu_seqlens is None else (total, 3, H, D)
+        """
+        use_flash = (
+            HAS_FLASH_ATTN
+            and qkv.is_cuda
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+        )
+        if use_flash:
+            if cu_seqlens is not None:
+                assert cu_seqlens.dtype == torch.int32
+                assert max_seqlen is not None
+                return flash_attn_varlen_qkvpacked_func(
+                    qkv,
+                    cu_seqlens,
+                    int(max_seqlen),
+                    softmax_scale=self.softmax_scale,
+                    causal=True,
+                    window_size=(self.window_size, -1),
+                )
+            else:
+                return flash_attn_qkvpacked_func(
+                    qkv,
+                    softmax_scale=self.softmax_scale,
+                    causal=True,
+                    window_size=(self.window_size, -1),
+                )
+
+        # Exact vectorized SDPA fallback
         if cu_seqlens is not None:
-            assert cu_seqlens.dtype == torch.int32
-            assert max_seqlen is not None
-            assert isinstance(max_seqlen, int)
-            return flash_attn_varlen_qkvpacked_func(
-                qkv,
-                cu_seqlens,
-                max_seqlen,
-                softmax_scale=self.softmax_scale,
-                causal=True,
-                window_size=(self.window_size, -1),
+            cu = cu_seqlens.long()
+            B = cu.shape[0] - 1
+            T, _, H, D = qkv.shape
+            max_len = int(max_seqlen) if max_seqlen is not None else int((cu[1:] - cu[:-1]).max().item())
+            lens = cu[1:] - cu[:-1]
+            seq_ids = torch.repeat_interleave(
+                torch.arange(B, device=qkv.device, dtype=torch.long), lens
             )
+            pos = torch.arange(T, device=qkv.device, dtype=torch.long) - cu[:-1][seq_ids]
+
+            # Right-padding is 100% exact for causal attention (real tokens never attend to pad).
+            padded = qkv.new_zeros((B, max_len, 3, H, D))
+            padded[seq_ids, pos] = qkv
+            q = padded[:, :, 0].transpose(1, 2)  # (B, H, L, D)
+            k = padded[:, :, 1].transpose(1, 2)
+            v = padded[:, :, 2].transpose(1, 2)
+            out_padded = _sdpa_causal(
+                q, k, v, softmax_scale=self.softmax_scale, window_size=self.window_size
+            )  # (B, L, H, D)
+            return out_padded[seq_ids, pos]
         else:
-            return flash_attn_qkvpacked_func(
-                qkv,
-                softmax_scale=self.softmax_scale,
-                causal=True,
-                window_size=(self.window_size, -1),
+            q = qkv[:, :, 0].transpose(1, 2)
+            k = qkv[:, :, 1].transpose(1, 2)
+            v = qkv[:, :, 2].transpose(1, 2)
+            return _sdpa_causal(
+                q, k, v, softmax_scale=self.softmax_scale, window_size=self.window_size
             )
 
 
 class FlashCausalCrossAttention(nn.Module):
-    """Implement the scaled dot product attention with softmax.
-    Arguments
-    ---------
-        softmax_scale: The temperature to use for the softmax attention.
-                      (default: 1/sqrt(d_keys) where d_keys is computed at
-                      runtime)
-        window_size: The window size to use for the attention.
-    """
+    """Implement the scaled dot product cross-attention with softmax (FlashAttn + SDPA fallback)."""
 
     def __init__(
         self,
         softmax_scale=None,
-        window_size=(-1, -1),
+        window_size=-1,
     ):
         super().__init__()
-        assert (
-            flash_attn_varlen_kvpacked_func is not None
-        ), "FlashAttention is not installed"
-        assert flash_attn_kvpacked_func is not None, "FlashAttention is not installed"
         self.softmax_scale = softmax_scale
         self.window_size = window_size
 
@@ -107,49 +151,41 @@ class FlashCausalCrossAttention(nn.Module):
         cu_seqlens_k=None,
         max_seqlen_k=None,
     ):
-        """Implements the multihead softmax attention.
-        Arguments
-        ---------
-            q: The tensor containing the query. (B, Sq, H, D)
-            kv: The tensor containing the key and value. (B, Sk, 2, H_k, D)
-            causal: if passed, will override self.causal
-            cu_seqlens: (batch_size + 1,), dtype torch.int32. The cumulative sequence lengths
-                of the sequences in the batch, used to index into q.
-            max_seqlen: int. Maximum sequence length in the batch of q.
-            cu_seqlens_k: (batch_size + 1,), dtype torch.int32. The cumulative sequence lengths
-                of the sequences in the batch, used to index into kv.
-            max_seqlen_k: int. Maximum sequence length in the batch of k and v.
-        """
-        assert q.dtype in [torch.float16, torch.bfloat16]
-        assert q.is_cuda and kv.is_cuda
-        if cu_seqlens is not None:
-            assert cu_seqlens.dtype == torch.int32
-            assert max_seqlen is not None
-            assert isinstance(max_seqlen, int)
-            assert cu_seqlens_k is not None
-            assert cu_seqlens_k.dtype == torch.int32
-            assert max_seqlen_k is not None
-            assert isinstance(max_seqlen_k, int)
-            return flash_attn_varlen_kvpacked_func(
-                q,
-                kv,
-                cu_seqlens,
-                cu_seqlens_k,
-                max_seqlen,
-                max_seqlen_k,
-                softmax_scale=self.softmax_scale,
-                causal=True,
-                window_size=(self.window_size, -1),
-            )
-        else:
-            assert kv.shape[0] == q.shape[0] and kv.shape[4] == q.shape[3]
-            return flash_attn_kvpacked_func(
-                q,
-                kv,
-                softmax_scale=self.softmax_scale,
-                causal=True,
-                window_size=(self.window_size, -1),
-            )
+        use_flash = (
+            HAS_FLASH_ATTN
+            and q.is_cuda
+            and kv.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+        )
+        if use_flash:
+            if cu_seqlens is not None:
+                return flash_attn_varlen_kvpacked_func(
+                    q,
+                    kv,
+                    cu_seqlens,
+                    cu_seqlens_k,
+                    int(max_seqlen),
+                    int(max_seqlen_k),
+                    softmax_scale=self.softmax_scale,
+                    causal=True,
+                    window_size=(self.window_size, -1),
+                )
+            else:
+                return flash_attn_kvpacked_func(
+                    q,
+                    kv,
+                    softmax_scale=self.softmax_scale,
+                    causal=True,
+                    window_size=(self.window_size, -1),
+                )
+
+        assert cu_seqlens is None, "Packed cross-attention SDPA fallback not needed"
+        q_t = q.transpose(1, 2)
+        k_t = kv[:, :, 0].transpose(1, 2)
+        v_t = kv[:, :, 1].transpose(1, 2)
+        return _sdpa_causal(
+            q_t, k_t, v_t, softmax_scale=self.softmax_scale, window_size=self.window_size
+        )
 
 
 class LinearResidual(nn.Linear):
@@ -311,7 +347,8 @@ class CausalMHA(nn.Module):
         if (
             inference_params.seqlen_offset == 0
             or flash_attn_with_kvcache is None
-            or not self.use_flash_attn
+            or not HAS_FLASH_ATTN
+            or not q.is_cuda
         ):
             # TODO: this only uses seqlen_offset and not lengths_per_sample.
             kv = self._update_kv_cache(kv, inference_params)
@@ -383,6 +420,8 @@ class CausalMHA(nn.Module):
         if (
             inference_params is None
             or inference_params.seqlen_offset == 0
+            or not HAS_FLASH_ATTN
+            or not x.is_cuda
             or (self.rotary_emb_dim == 0 or self.rotary_emb_dim % 16 != 0)
         ):
             if self.rotary_emb_dim > 0:

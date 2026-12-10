@@ -1,321 +1,188 @@
 """
-Colored HTML tokenization visualization for WandB logging.
-
-Renders Stage-1 (byte -> section) and Stage-2 (section -> higher-level section)
-segmentations of corpus sequences using alternating pastel highlight colors so
-every distinct tokenized section is visually clear in WandB.
+Planning evaluation metrics, HTML/terminal visualizers, and character-tile strip renderers
+for Weights & Biases logging in the H-Net Visual World Model Planner.
 """
 
 import html
 from typing import List, Tuple
 
+import numpy as np
+from PIL import Image
 import torch
 
-# 12 high-contrast, colorblind-friendly pastel background colors (paired with dark text)
-SECTION_COLORS = [
-    "#ffd6a5",  # peach
-    "#caffbf",  # mint
-    "#9bf6ff",  # sky
-    "#bdb2ff",  # lavender
-    "#ffc6ff",  # pink
-    "#fdffb6",  # butter
-    "#ffadad",  # coral
-    "#a0c4ff",  # periwinkle
-    "#d8f3dc",  # sage
-    "#fde4cf",  # apricot
-    "#e2ece9",  # seafoam
-    "#f1c0e8",  # orchid
-]
-
-# Matching 256-color ANSI pastel background codes (paired with black text \033[30m)
-ANSI_BG_COLORS = [
-    223,  # peach
-    194,  # mint
-    159,  # sky
-    183,  # lavender
-    219,  # pink
-    229,  # butter
-    217,  # coral
-    153,  # periwinkle
-    157,  # sage
-    224,  # apricot
-    195,  # seafoam
-    218,  # orchid
-]
-ANSI_RESET = "\033[0m"
-ANSI_FG_DARK = "\033[30m"
+from hnet.models.planner import PlanningEvalResult
+from hnet.utils.data import EvalPlanningBatch
 
 
-def _extract_spans_from_boundaries(boundary_mask: List[bool]) -> List[Tuple[int, int]]:
-    """
-    Given a boolean boundary mask for one sequence (length L, boundary_mask[0] == True),
-    returns list of half-open spans [(s_0, e_0), (s_1, e_1), ...] covering [0, L).
-    """
-    L = len(boundary_mask)
-    if L == 0:
-        return []
-    starts = [i for i, b in enumerate(boundary_mask) if b]
-    if not starts or starts[0] != 0:
-        starts = [0] + starts
-    spans = []
-    for idx, s in enumerate(starts):
-        e = starts[idx + 1] if idx + 1 < len(starts) else L
-        if e > s:
-            spans.append((s, e))
-    return spans
+def _char_accuracy(preds: List[str], targets: List[str]) -> float:
+    total = 0
+    correct = 0
+    for p, t in zip(preds, targets):
+        n = min(len(p), len(t))
+        total += n
+        correct += sum(1 for i in range(n) if p[i] == t[i])
+    return float(correct) / float(max(1, total))
 
 
-def _map_stage2_to_byte_spans(
-    s1_byte_spans: List[Tuple[int, int]],
-    s2_boundary_mask: List[bool],
-) -> List[Tuple[int, int]]:
-    """
-    Maps Stage-2 chunk boundaries (defined over Stage-1 chunks) back to byte spans [start_byte, end_byte).
-    """
-    s2_chunk_spans = _extract_spans_from_boundaries(s2_boundary_mask)
-    byte_spans: List[Tuple[int, int]] = []
-    for c_start, c_end in s2_chunk_spans:
-        b_start = s1_byte_spans[c_start][0]
-        b_end = s1_byte_spans[c_end - 1][1]
-        byte_spans.append((b_start, b_end))
-    return byte_spans
+def compute_planning_metrics(
+    batch: EvalPlanningBatch,
+    result: PlanningEvalResult,
+) -> dict[str, float]:
+    """Computes scalar planning metrics for logging to WandB and stdout."""
+    goal_acc_init = _char_accuracy(result.decoded_goal_init, batch.goal_texts)
+    goal_acc_final = _char_accuracy(result.decoded_goal_final, batch.goal_texts)
+    inter_acc_init = _char_accuracy(result.decoded_inter_init, batch.inter_texts)
+    inter_acc_final = _char_accuracy(result.decoded_inter_final, batch.inter_texts)
 
+    full_preds = [i + g for i, g in zip(result.decoded_inter_final, result.decoded_goal_final)]
+    full_targets = [i + g for i, g in zip(batch.inter_texts, batch.goal_texts)]
+    full_acc_final = _char_accuracy(full_preds, full_targets)
 
-def _render_sequence_html(
-    seq_bytes: List[int],
-    spans: List[Tuple[int, int]],
-    seq_idx: int,
-    stage_label: str,
-    token_mse: List[float] | None = None,
-) -> str:
-    """
-    Renders a single sequence's byte spans as colored HTML inline spans.
-    """
-    n_bytes = len(seq_bytes)
-    n_sections = len(spans)
-    compression = n_bytes / max(1, n_sections)
-
-    parts = [
-        f'<div style="margin-bottom:14px; padding:10px 12px; border:1px solid #d0d7de; '
-        f'border-radius:6px; background:#ffffff; color:#1f2328;">',
-        f'<div style="font-family:system-ui,sans-serif; font-size:12px; font-weight:600; '
-        f'color:#57606a; margin-bottom:6px;">'
-        f'{html.escape(stage_label)} &middot; Seq #{seq_idx + 1} &middot; '
-        f'{n_bytes} bytes &rarr; {n_sections} sections ({compression:.2f} bytes/section)'
-        f'</div>',
-        f'<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; '
-        f'font-size:13px; line-height:1.85; white-space:pre-wrap; word-break:break-word;">',
-    ]
-
-    for sec_idx, (s, e) in enumerate(spans):
-        color = SECTION_COLORS[sec_idx % len(SECTION_COLORS)]
-        raw_chunk = bytes(b for b in seq_bytes[s:e] if b < 254)  # strip BOS/EOS control bytes
-        text = raw_chunk.decode("utf-8", errors="replace")
-        escaped = html.escape(text)
-        # Make trailing/leading whitespace visibly subtle inside colored pills
-        mse_info = ""
-        if token_mse is not None and s < len(token_mse):
-            mse_info = f" | boundary MSE={token_mse[s]:.4f}"
-        title = f"Section {sec_idx} | bytes [{s}:{e}] (len={e - s}){mse_info}"
-        parts.append(
-            f'<span title="{html.escape(title)}" '
-            f'style="background-color:{color}; color:#111111; '
-            f'padding:1px 2px; margin:0 1px 0 0; border-radius:3px; '
-            f'border-right:1px solid rgba(0,0,0,0.12);">{escaped}</span>'
-        )
-
-    parts.append("</div></div>")
-    return "".join(parts)
-
-
-def render_tokenization_html(
-    input_ids: torch.Tensor,
-    stage1_boundary_mask: torch.Tensor,
-    stage1_cu_seqlens: torch.Tensor,
-    stage2_boundary_mask: torch.Tensor,
-    stage2_cu_seqlens: torch.Tensor,
-    stage1_token_mse: torch.Tensor | None = None,
-    step: int = 0,
-) -> Tuple[str, str, dict]:
-    """
-    Renders colored HTML tokenization pages for Stage 1 and Stage 2 across a batch
-    of probe sequences (typically 10 sequences of training `seq_len`).
-
-    Args:
-        input_ids: (B, L) byte IDs.
-        stage1_boundary_mask: (T1,) packed bool tensor.
-        stage1_cu_seqlens: (B + 1,) cumulative lengths for Stage 1.
-        stage2_boundary_mask: (T2,) packed bool tensor.
-        stage2_cu_seqlens: (B + 1,) cumulative lengths for Stage 2.
-        stage1_token_mse: optional (T1,) per-token MSE tensor.
-        step: current training step for header display.
-
-    Returns:
-        (stage1_html, stage2_html, probe_stats_dict)
-    """
-    B, L = input_ids.shape
-    ids_cpu = input_ids.detach().cpu().tolist()
-    s1_mask_cpu = stage1_boundary_mask.detach().cpu().tolist()
-    s1_cu = stage1_cu_seqlens.detach().cpu().tolist()
-    s2_mask_cpu = stage2_boundary_mask.detach().cpu().tolist()
-    s2_cu = stage2_cu_seqlens.detach().cpu().tolist()
-    s1_mse_cpu = stage1_token_mse.detach().cpu().tolist() if stage1_token_mse is not None else None
-
-    s1_blocks: List[str] = []
-    s2_blocks: List[str] = []
-    total_bytes = 0
-    total_s1_sections = 0
-    total_s2_sections = 0
-
-    for b in range(B):
-        b1_s, b1_e = s1_cu[b], s1_cu[b + 1]
-        b2_s, b2_e = s2_cu[b], s2_cu[b + 1]
-
-        seq_bytes = ids_cpu[b]
-        seq_s1_mask = s1_mask_cpu[b1_s:b1_e]
-        seq_s2_mask = s2_mask_cpu[b2_s:b2_e]
-        seq_s1_mse = s1_mse_cpu[b1_s:b1_e] if s1_mse_cpu is not None else None
-
-        s1_spans = _extract_spans_from_boundaries(seq_s1_mask)
-        s2_byte_spans = _map_stage2_to_byte_spans(s1_spans, seq_s2_mask)
-
-        total_bytes += len(seq_bytes)
-        total_s1_sections += len(s1_spans)
-        total_s2_sections += len(s2_byte_spans)
-
-        s1_blocks.append(
-            _render_sequence_html(
-                seq_bytes=seq_bytes,
-                spans=s1_spans,
-                seq_idx=b,
-                stage_label=f"Stage 1 (Step {step})",
-                token_mse=seq_s1_mse,
-            )
-        )
-        s2_blocks.append(
-            _render_sequence_html(
-                seq_bytes=seq_bytes,
-                spans=s2_byte_spans,
-                seq_idx=b,
-                stage_label=f"Stage 2 (Step {step})",
-                token_mse=None,
-            )
-        )
-
-    s1_ratio = total_bytes / max(1, total_s1_sections)
-    s2_ratio = total_bytes / max(1, total_s2_sections)
-    s2_over_s1 = total_s1_sections / max(1, total_s2_sections)
-
-    wrapper_open = (
-        '<div style="background:#f6f8fa; padding:12px; border-radius:8px; '
-        'font-family:system-ui,sans-serif;">'
-    )
-    s1_header = (
-        f'<h3 style="margin:0 0 10px 0; color:#1f2328;">'
-        f'Stage 1 Tokenization (Step {step}) &mdash; '
-        f'Avg {s1_ratio:.2f} bytes/section ({B} sequences, {L} bytes each)</h3>'
-    )
-    s2_header = (
-        f'<h3 style="margin:0 0 10px 0; color:#1f2328;">'
-        f'Stage 2 Tokenization (Step {step}) &mdash; '
-        f'Avg {s2_ratio:.2f} bytes/section ({s2_over_s1:.2f} Stage-1 chunks/section)</h3>'
+    reduction_pct = (
+        100.0 * (result.goal_mse_init - result.goal_mse_final) / max(result.goal_mse_init, 1e-8)
     )
 
-    stage1_html = wrapper_open + s1_header + "".join(s1_blocks) + "</div>"
-    stage2_html = wrapper_open + s2_header + "".join(s2_blocks) + "</div>"
-
-    stats = {
-        "probe/stage1_bytes_per_section": s1_ratio,
-        "probe/stage2_bytes_per_section": s2_ratio,
-        "probe/stage2_chunks_per_section": s2_over_s1,
-        "probe/stage1_total_sections": total_s1_sections,
-        "probe/stage2_total_sections": total_s2_sections,
+    metrics = {
+        "eval/goal_mse_init": result.goal_mse_init,
+        "eval/goal_mse_final": result.goal_mse_final,
+        "eval/goal_mse_reduction_pct": reduction_pct,
+        "eval/goal_char_acc_init": goal_acc_init,
+        "eval/goal_char_acc_final": goal_acc_final,
+        "eval/inter_char_acc_init": inter_acc_init,
+        "eval/inter_char_acc_final": inter_acc_final,
+        "eval/full_horizon_char_acc_final": full_acc_final,
+        "eval/plan_action_norm": result.action_norm_final,
     }
-    return stage1_html, stage2_html, stats
+    if result.inter_mse_init is not None:
+        metrics["eval/inter_mse_init"] = result.inter_mse_init
+    if result.inter_mse_final is not None:
+        metrics["eval/inter_mse_final"] = result.inter_mse_final
+    return metrics
 
 
-def _render_sequence_ansi(
-    seq_bytes: List[int],
-    spans: List[Tuple[int, int]],
-    seq_idx: int,
-    stage_label: str,
-    max_bytes: int = 0,
+def render_planning_html(
+    batch: EvalPlanningBatch,
+    result: PlanningEvalResult,
+    metrics: dict[str, float],
+    step: int,
 ) -> str:
-    """
-    Renders a single sequence's byte spans as ANSI 256-color background-highlighted text
-    suitable for direct terminal / Kaggle notebook stdout display.
-    """
-    n_bytes = len(seq_bytes)
-    n_sections = len(spans)
-    compression = n_bytes / max(1, n_sections)
+    """Renders an HTML planning comparison table for WandB."""
+    rows: List[str] = []
+    for idx in range(len(batch.prompt_texts)):
+        st = batch.styles[idx]
+        mse0 = result.goal_mse_per_sample_init[idx]
+        mse1 = result.goal_mse_per_sample_final[idx]
+        red = 100.0 * (mse0 - mse1) / max(mse0, 1e-8)
+
+        swatch = (
+            f'<span style="display:inline-block; padding:2px 6px; border-radius:4px; '
+            f'background:{st.hex_bg()}; color:{st.hex_fg()}; border:1px solid #cbd5e1; '
+            f'font-size:11px; font-weight:600;">{html.escape(st.font_name)} '
+            f'({st.font_size}px, {st.angle:+.1f}&deg;)</span>'
+        )
+        rows.append(
+            f'<tr style="border-bottom:1px solid #e2e8f0;">'
+            f'<td style="padding:8px; vertical-align:top;">#{idx + 1}<br>{swatch}</td>'
+            f'<td style="padding:8px; font-family:monospace; white-space:pre-wrap;">'
+            f'<b>Prompt:</b> {html.escape(repr(batch.prompt_texts[idx]))}<br>'
+            f'<b>True Mid:</b> <span style="background:#dcfce7;padding:1px 3px;">{html.escape(repr(batch.inter_texts[idx]))}</span><br>'
+            f'<b>Plan Mid (init):</b> <span style="background:#f1f5f9;padding:1px 3px;">{html.escape(repr(result.decoded_inter_init[idx]))}</span><br>'
+            f'<b>Plan Mid (opt):</b> <span style="background:#dbeafe;padding:1px 3px;">{html.escape(repr(result.decoded_inter_final[idx]))}</span>'
+            f'</td>'
+            f'<td style="padding:8px; font-family:monospace; white-space:pre-wrap;">'
+            f'<b>True Goal:</b> <span style="background:#dcfce7;padding:1px 3px;">{html.escape(repr(batch.goal_texts[idx]))}</span><br>'
+            f'<b>Goal (init):</b> <span style="background:#f1f5f9;padding:1px 3px;">{html.escape(repr(result.decoded_goal_init[idx]))}</span><br>'
+            f'<b>Goal (opt):</b> <span style="background:#fef3c7;padding:1px 3px;">{html.escape(repr(result.decoded_goal_final[idx]))}</span>'
+            f'</td>'
+            f'<td style="padding:8px; font-family:monospace; white-space:nowrap;">'
+            f'{mse0:.4f} &rarr; <b>{mse1:.4f}</b><br>({red:+.1f}%)'
+            f'</td>'
+            f'</tr>'
+        )
 
     header = (
-        f"\033[1m[{stage_label} | Seq #{seq_idx + 1} | "
-        f"{n_bytes} bytes -> {n_sections} sections ({compression:.2f} B/sec)]\033[0m\n"
+        f'<div style="background:#f8fafc; padding:12px; border-radius:8px; font-family:system-ui,sans-serif; color:#0f172a;">'
+        f'<h3 style="margin:0 0 8px 0;">H-Net World Model Planning Eval @ Step {step}</h3>'
+        f'<div style="font-size:13px; margin-bottom:10px; color:#334155;">'
+        f'Goal MSE: <b>{metrics["eval/goal_mse_init"]:.4f} &rarr; {metrics["eval/goal_mse_final"]:.4f}</b> '
+        f'({metrics["eval/goal_mse_reduction_pct"]:+.1f}%) &middot; '
+        f'Goal Char Acc: <b>{metrics["eval/goal_char_acc_final"] * 100:.1f}%</b> &middot; '
+        f'Mid Char Acc: <b>{metrics["eval/inter_char_acc_final"] * 100:.1f}%</b>'
+        f'</div>'
+        f'<table style="width:100%; border-collapse:collapse; background:#ffffff; border:1px solid #cbd5e1; font-size:12px;">'
+        f'<thead><tr style="background:#f1f5f9; text-align:left;">'
+        f'<th style="padding:8px;">Sample / Style</th>'
+        f'<th style="padding:8px;">Prompt &amp; Planned Intermediate</th>'
+        f'<th style="padding:8px;">Target &amp; Achieved Goal</th>'
+        f'<th style="padding:8px;">Goal MSE</th>'
+        f'</tr></thead><tbody>'
     )
-
-    chunks_out: List[str] = []
-    for sec_idx, (s, e) in enumerate(spans):
-        if max_bytes > 0 and s >= max_bytes:
-            chunks_out.append("...")
-            break
-        e_clipped = min(e, max_bytes) if max_bytes > 0 else e
-        bg = ANSI_BG_COLORS[sec_idx % len(ANSI_BG_COLORS)]
-        style = f"\033[48;5;{bg}m{ANSI_FG_DARK}"
-        raw_chunk = bytes(b for b in seq_bytes[s:e_clipped] if b < 254)
-        text = raw_chunk.decode("utf-8", errors="replace")
-        # Reset ANSI before any newline so the background color doesn't bleed across the terminal width
-        text = text.replace("\r", "").replace("\n", f"↵{ANSI_RESET}\n{style}")
-        chunks_out.append(f"{style}{text}{ANSI_RESET}")
-
-    return header + "".join(chunks_out)
+    return header + "".join(rows) + "</tbody></table></div>"
 
 
-def render_tokenization_ansi(
-    input_ids: torch.Tensor,
-    stage1_boundary_mask: torch.Tensor,
-    stage1_cu_seqlens: torch.Tensor,
-    stage2_boundary_mask: torch.Tensor,
-    stage2_cu_seqlens: torch.Tensor,
-    step: int = 0,
-    num_seqs: int = 2,
-    max_bytes: int = 0,
+def render_planning_terminal(
+    batch: EvalPlanningBatch,
+    result: PlanningEvalResult,
+    metrics: dict[str, float],
+    step: int,
+    max_show: int = 4,
 ) -> str:
-    """
-    Renders colored ANSI terminal output for both Stage 1 and Stage 2 tokenizations.
-    """
-    B = input_ids.shape[0]
-    n_show = B if num_seqs <= 0 else min(B, num_seqs)
-
-    ids_cpu = input_ids[:n_show].detach().cpu().tolist()
-    s1_mask_cpu = stage1_boundary_mask.detach().cpu().tolist()
-    s1_cu = stage1_cu_seqlens.detach().cpu().tolist()
-    s2_mask_cpu = stage2_boundary_mask.detach().cpu().tolist()
-    s2_cu = stage2_cu_seqlens.detach().cpu().tolist()
-
-    lines: List[str] = [
-        f"\n{'=' * 72}",
-        f" Tokenization Visualization @ Step {step} (showing {n_show}/{B} probe seqs)",
-        f"{'=' * 72}",
+    """Formats a crisp terminal summary of planning evaluation for Kaggle stdout."""
+    lines = [
+        f"\n{'=' * 78}",
+        f" Planning Eval @ Step {step} | "
+        f"Goal MSE: {metrics['eval/goal_mse_init']:.4f} -> {metrics['eval/goal_mse_final']:.4f} "
+        f"({metrics['eval/goal_mse_reduction_pct']:+.1f}%) | "
+        f"Goal Acc: {metrics['eval/goal_char_acc_final'] * 100:.1f}% | "
+        f"Mid Acc: {metrics['eval/inter_char_acc_final'] * 100:.1f}%",
+        f"{'=' * 78}",
     ]
-
-    for b in range(n_show):
-        b1_s, b1_e = s1_cu[b], s1_cu[b + 1]
-        b2_s, b2_e = s2_cu[b], s2_cu[b + 1]
-
-        s1_spans = _extract_spans_from_boundaries(s1_mask_cpu[b1_s:b1_e])
-        s2_byte_spans = _map_stage2_to_byte_spans(s1_spans, s2_mask_cpu[b2_s:b2_e])
-
+    n_show = min(max_show, len(batch.prompt_texts))
+    for i in range(n_show):
+        st = batch.styles[i]
+        m0 = result.goal_mse_per_sample_init[i]
+        m1 = result.goal_mse_per_sample_final[i]
         lines.append(
-            _render_sequence_ansi(
-                ids_cpu[b], s1_spans, seq_idx=b, stage_label=f"Stage 1 @ step {step}", max_bytes=max_bytes
-            )
+            f"[{i + 1}] Font={st.font_name} ({st.font_size}px, rot={st.angle:+.1f}deg) | "
+            f"GoalMSE: {m0:.4f} -> {m1:.4f}"
+        )
+        lines.append(f"    Prompt   : {batch.prompt_texts[i]!r}")
+        lines.append(
+            f"    True Mid : {batch.inter_texts[i]!r}  |  Plan Mid (opt): {result.decoded_inter_final[i]!r}"
         )
         lines.append(
-            _render_sequence_ansi(
-                ids_cpu[b], s2_byte_spans, seq_idx=b, stage_label=f"Stage 2 @ step {step}", max_bytes=max_bytes
-            )
+            f"    True Goal: {batch.goal_texts[i]!r}  |  Achieved Goal : {result.decoded_goal_final[i]!r}"
         )
-        lines.append("-" * 72)
+    lines.append("=" * 78 + "\n")
+    return "\n".join(lines)
 
-    return "\n".join(lines) + "\n"
+
+def make_char_sequence_strip_image(
+    images: torch.Tensor,
+    max_rows: int = 4,
+    max_cols: int = 24,
+    pad: int = 2,
+) -> Image.Image:
+    """
+    Creates a visual RGB strip grid from a batch of rendered character-sequence images
+    `(B, L, 3, H, W)` (uint8 or float in [-1, 1]) for visual verification in WandB.
+    """
+    B, L, C, H, W = images.shape
+    rows = min(B, max_rows)
+    cols = min(L, max_cols)
+    sub = images[:rows, :cols].detach().cpu()
+    if sub.dtype != torch.uint8:
+        sub = ((sub.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
+
+    grid_h = rows * H + (rows + 1) * pad
+    grid_w = cols * W + (cols + 1) * pad
+    canvas = np.full((grid_h, grid_w, 3), 240, dtype=np.uint8)
+
+    arr = sub.permute(0, 1, 3, 4, 2).numpy()  # (rows, cols, H, W, 3)
+    for r in range(rows):
+        y0 = pad + r * (H + pad)
+        for c in range(cols):
+            x0 = pad + c * (W + pad)
+            canvas[y0 : y0 + H, x0 : x0 + W] = arr[r, c]
+
+    return Image.fromarray(canvas, mode="RGB")

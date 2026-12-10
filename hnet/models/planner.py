@@ -1,462 +1,290 @@
 """
-H-Net Planner: 2-Stage Hierarchical Predictive Tokenizer with SIGReg (arXiv:2511.08544).
+H-Net Visual World Model Planner.
 
-Architecture (context-free encoder targets -> no temporal oscillator/shortcut):
-  1. Stage 1 Byte Encoder: encodes each byte x_t independently into z^(1)_t (d=512).
-     SIGReg is applied directly on z^(1).
-  2. Stage 1 Mamba-2 + Predictor: Mamba processes z^(1) in packed mode (cu_seqlens/seq_idx)
-     to produce causal context h^(1), and Predictor(h^(1)_{t-1}) predicts the NEXT byte's
-     encoder representation z^(1)_t via MSE.
-  3. Stage 1 Boundary Detection: position t starts a new section iff MSE_t >= mean(MSE)
-     (plus sequence starts are always boundaries).
-  4. Position-Aware Intra-Boundary Combiner + Stage 2 Encoder:
-     Combines ONLY the Stage-1 encoder outputs z^(1) strictly within each boundary [s, e]
-     using dual start/end Rotary Positional Binding (RoPE) + nonlinear SwiGLU + learned
-     segment attention & scaled-sum pooling, then encodes to z^(2)_k (d=768).
-     SIGReg is applied directly on z^(2).
-  5. Stage 2 Mamba-2 + Predictor: Mamba processes packed variable-length z^(2) sequences
-     (with next_cu_seqlens / seq_idx, matching H-Net) to produce h^(2), and
-     Predictor(h^(2)_{k-1}) predicts the NEXT section's encoder representation z^(2)_k
-     via MSE, producing Stage 2 boundaries.
+Architecture:
+  1. Character Image Encoder (`CharImageEncoder`):
+     Encodes each rendered character image `(3, H, W)` independently into a latent
+     representation `z_t in R^{d_enc}`.
+  2. SIGReg (`arXiv:2511.08544`):
+     Applied directly to encoder representations `z` to enforce an isotropic standard
+     Gaussian distribution `N(0, I)` and prevent representation collapse without
+     stop-gradients or EMA target encoders.
+  3. Variational Latent Action Encoder (`LatentActionEncoder`):
+     Takes consecutive character representations `(z_t, z_{t+1})` and predicts `(mu_t, std_t)`
+     of a 128-dim latent action `a_t ~ N(mu_t, std_t^2)`. Minimizes analytical KL divergence
+     `D_KL(q(a_t | z_t, z_{t+1}) || N(0, I))`.
+  4. Action Concatenation + H-Net Chunker / Compressor (`HNet`):
+     Concatenates `[z_t; a_t]` before sending the sequence into H-Net's hierarchical
+     encoder -> dynamic chunker/compressor -> main network -> dechunker -> decoder.
+  5. Next-State Representation Predictor (`NextStatePredictor`):
+     Predicts the next character's encoder representation `z_{t+1}` using MSE loss.
+  6. Gradient-Based Planning (`plan_to_goal`):
+     Given an encoded prompt and an encoded goal sequence (in the same font/style),
+     autoregessively rolls out a horizon of latent states, optimizes the horizon's latent
+     action variables to minimize goal MSE, and decodes intermediate/goal states via
+     nearest-neighbor lookup against all 95 ASCII characters encoded in that exact font/style.
 """
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hnet.models.config_planner import HNetPlannerConfig
-from hnet.modules.block import create_block
-from hnet.modules.mlp import SwiGLU
+from hnet.models.config_planner import HNetWorldModelConfig
+from hnet.models.hnet import HNet
+from hnet.modules.block import Mamba2Wrapper
+from hnet.modules.dc import RoutingModuleOutput
 from hnet.modules.rmsnorm import RMSNorm
 from hnet.modules.sigreg import SIGReg
-from hnet.modules.utils import get_seq_idx
+from hnet.utils.char_render import ids_to_text, normalize_image_batch
+
+
+def _load_balancing_loss(router_output: RoutingModuleOutput, N: float) -> torch.Tensor:
+    """H-Net dynamic chunking ratio / load-balancing loss."""
+    tokenized_prob = router_output.boundary_prob[..., -1].float()
+    boundary_mask = router_output.boundary_mask
+    true_ratio = boundary_mask.float().mean()
+    average_prob = tokenized_prob.mean()
+    return (
+        (1.0 - true_ratio) * (1.0 - average_prob)
+        + true_ratio * average_prob * (N - 1.0)
+    ) * (N / (N - 1.0))
+
+
+def _gn_groups(channels: int, max_groups: int = 8) -> int:
+    for g in range(min(max_groups, channels), 0, -1):
+        if channels % g == 0:
+            return g
+    return 1
 
 
 @dataclass
-class StageOutput:
-    encoder_states: torch.Tensor       # (T, D) context-free encoder representations z
-    mamba_states: torch.Tensor         # (T, D) causal Mamba hidden states h
-    cu_seqlens: torch.Tensor           # (B + 1,)
-    max_seqlen: int
-    mse_loss: torch.Tensor             # scalar (fp32)
-    sigreg_loss: torch.Tensor          # scalar (fp32)
-    total_loss: torch.Tensor           # scalar (fp32)
-    token_mse: torch.Tensor            # (T,) detached fp32 per-token MSE (0 at seq starts)
-    boundary_mask: torch.Tensor        # (T,) bool (True where new section starts)
-    boundary_rate: torch.Tensor        # scalar float
-    z_std: torch.Tensor                # scalar float (SIGReg target diagnostic on encoder output z)
-    z_norm: torch.Tensor               # scalar float (mean L2 norm of z)
-    cos_sim_adj: torch.Tensor          # scalar float (mean cosine sim between z_t and z_{t-1})
-
-
-@dataclass
-class HNetPlannerOutput:
+class WorldModelOutput:
     total_loss: torch.Tensor
-    stage1: StageOutput
-    stage2: StageOutput
+    mse_loss: torch.Tensor
+    sigreg_loss: torch.Tensor
+    kl_loss: torch.Tensor            # scalar KL loss used in optimization (nats)
+    kl_nats_raw: torch.Tensor        # raw analytical KL in nats (sum over d_action)
+    kl_per_dim: torch.Tensor         # mean analytical KL per action dim
+    ratio_loss: torch.Tensor         # H-Net load-balancing ratio loss
+    effective_kl_weight: float
+    pred_z_next: torch.Tensor        # (B, L - 1, d_enc)
+    z_all: torch.Tensor              # (B, L, d_enc)
+    actions: torch.Tensor            # (B, L - 1, d_action)
+    action_mu: torch.Tensor          # (B, L - 1, d_action)
+    action_std: torch.Tensor         # (B, L - 1, d_action)
+    bpred_outputs: List[RoutingModuleOutput]
+    boundary_rates: List[torch.Tensor]
+    z_std: torch.Tensor
+    z_norm: torch.Tensor
+    cos_sim_adj: torch.Tensor
+    action_mu_norm: torch.Tensor
+    action_std_mean: torch.Tensor
 
 
-class ByteMLPEncoder(nn.Module):
-    """Encodes each byte ID independently into a d_model vector (embedding + residual MLP)."""
+@dataclass
+class PlanningEvalResult:
+    goal_mse_init: float
+    goal_mse_final: float
+    goal_mse_per_sample_init: List[float]
+    goal_mse_per_sample_final: List[float]
+    inter_mse_init: Optional[float]
+    inter_mse_final: Optional[float]
+    pred_ids_init: torch.Tensor          # (B, H) long
+    pred_ids_final: torch.Tensor         # (B, H) long
+    decoded_inter_init: List[str]
+    decoded_inter_final: List[str]
+    decoded_goal_init: List[str]
+    decoded_goal_final: List[str]
+    action_norm_final: float
+    loss_curve: List[float]
+
+
+class _ConvResBlock(nn.Module):
+    """Lightweight GroupNorm + GELU residual conv block preserving spatial structure."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        g = _gn_groups(channels)
+        self.norm1 = nn.GroupNorm(g, channels)
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(g, channels)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv1(self.act(self.norm1(x)))
+        h = self.conv2(self.act(self.norm2(h)))
+        return x + h
+
+
+class CharImageEncoder(nn.Module):
+    """
+    Encodes individual character images `(N, 3, H, W)` into latent representations
+    `z in R^{d_enc}`.
+
+    Preserves a `4 x 4` spatial feature grid before flattening (no global average pooling)
+    so spatial orientation and vertical baseline distinctions (`b`/`d`/`p`/`q`, `,`/`'`,
+    `-`/`_`) remain cleanly separable in latent space. Output is intentionally unnormalized
+    so SIGReg shapes the full isotropic Gaussian distribution `N(0, I)`.
+    """
 
     def __init__(
         self,
-        vocab_size: int,
-        d_model: int,
-        mult: int = 2,
-        device=None,
-        dtype=None,
+        in_channels: int = 3,
+        channels: Tuple[int, int, int] = (64, 128, 256),
+        d_enc: int = 384,
+        spatial_bottleneck: int = 128,
     ) -> None:
         super().__init__()
-        factory_kwargs = {"device": device, "dtype": dtype}
-        self.embedding = nn.Embedding(vocab_size, d_model, **factory_kwargs)
-        self.norm = RMSNorm(d_model, eps=1e-5, **factory_kwargs)
-        self.mlp = SwiGLU(
-            d_model,
-            d_intermediate=d_model * mult,
-            bias=False,
-            multiple_of=64,
-            **factory_kwargs,
+        c0, c1, c2 = channels
+        self.d_enc = d_enc
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, c0, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(c0), c0),
+            nn.GELU(),
+            _ConvResBlock(c0),
+        )
+        self.stage2 = nn.Sequential(
+            nn.Conv2d(c0, c1, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(c1), c1),
+            nn.GELU(),
+            _ConvResBlock(c1),
+        )
+        self.stage3 = nn.Sequential(
+            nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(c2), c2),
+            nn.GELU(),
+            _ConvResBlock(c2),
+        )
+        self.spatial_proj = nn.Sequential(
+            nn.Conv2d(c2, spatial_bottleneck, kernel_size=1, bias=False),
+            nn.GroupNorm(_gn_groups(spatial_bottleneck), spatial_bottleneck),
+            nn.GELU(),
+            nn.AdaptiveAvgPool2d((4, 4)),
+        )
+        flat_dim = spatial_bottleneck * 16
+        mlp_hidden = max(d_enc * 2, 512)
+        self.head = nn.Sequential(
+            nn.Flatten(start_dim=1),
+            nn.Linear(flat_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Linear(mlp_hidden, d_enc),
         )
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = self.embedding(input_ids)
-        return x + self.mlp(self.norm(x))
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (N, C, H, W) float in [-1, 1] -> (N, d_enc)"""
+        h = self.stem(x)
+        h = self.stage2(h)
+        h = self.stage3(h)
+        h = self.spatial_proj(h)
+        return self.head(h)
 
 
-class NextTokenPredictor(nn.Module):
-    """Predicts next token's encoder representation z_t from causal Mamba state h_{t-1}."""
+class LatentActionEncoder(nn.Module):
+    """
+    Variational latent action encoder q(a_t | z_t, z_{t+1}).
+
+    Takes two consecutive character representations `(z_t, z_{t+1})`, predicts
+    `(mu_t, logvar_t)` in `R^{d_action}` (default 128), samples `a_t` via the
+    reparameterization trick, and computes analytical KL(q || N(0, I)).
+    """
 
     def __init__(
         self,
-        d_model: int,
-        mult: int = 1,
-        device=None,
-        dtype=None,
+        d_enc: int,
+        d_action: int = 128,
+        hidden_dim: int = 512,
+        logvar_min: float = -10.0,
+        logvar_max: float = 4.0,
+        free_bits: float = 0.0,
     ) -> None:
         super().__init__()
-        factory_kwargs = {"device": device, "dtype": dtype}
-        d_hidden = d_model * mult
-        self.norm = RMSNorm(d_model, eps=1e-5, **factory_kwargs)
-        self.fc1 = nn.Linear(d_model, d_hidden, bias=True, **factory_kwargs)
+        self.d_enc = d_enc
+        self.d_action = d_action
+        self.logvar_min = logvar_min
+        self.logvar_max = logvar_max
+        self.free_bits = free_bits
+
+        self.in_norm = RMSNorm(2 * d_enc, eps=1e-5)
+        self.fc1 = nn.Linear(2 * d_enc, hidden_dim)
+        self.act1 = nn.GELU()
+        self.mid_norm = RMSNorm(hidden_dim, eps=1e-5)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.act2 = nn.GELU()
+        self.mu_head = nn.Linear(hidden_dim, d_action)
+        self.logvar_head = nn.Linear(hidden_dim, d_action)
+
+    def encode_params(
+        self, z_curr: torch.Tensor, z_next: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        pair = torch.cat([z_curr, z_next], dim=-1)
+        h = self.act1(self.fc1(self.in_norm(pair)))
+        h = h + self.act2(self.fc2(self.mid_norm(h)))
+        mu = self.mu_head(h)
+        logvar = self.logvar_head(h).clamp(min=self.logvar_min, max=self.logvar_max)
+        return mu, logvar
+
+    def encode_mean(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> torch.Tensor:
+        mu, _ = self.encode_params(z_curr, z_next)
+        return mu
+
+    def forward(
+        self,
+        z_curr: torch.Tensor,
+        z_next: torch.Tensor,
+        sample: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mu, logvar = self.encode_params(z_curr, z_next)
+
+        # Compute std, reparameterization, and KL in fp32 for T4 fp16 stability
+        mu_f = mu.float()
+        lv_f = logvar.float()
+        std_f = torch.exp(0.5 * lv_f)
+
+        if sample:
+            eps = torch.randn_like(std_f)
+            action = (mu_f + std_f * eps).to(z_curr.dtype)
+        else:
+            action = mu
+
+        kl_elem = 0.5 * (mu_f.square() + lv_f.exp() - 1.0 - lv_f)  # (..., d_action)
+        kl_nats_raw = kl_elem.sum(dim=-1).mean()
+        kl_per_dim = kl_elem.mean()
+        if self.free_bits > 0.0:
+            kl_loss = kl_elem.clamp(min=self.free_bits).sum(dim=-1).mean()
+        else:
+            kl_loss = kl_nats_raw
+
+        return action, mu_f, std_f, kl_loss, kl_nats_raw, kl_per_dim
+
+
+class NextStatePredictor(nn.Module):
+    """Maps H-Net output state `h_t` (d_model[0]) to predicted next character state `z_{t+1}` (d_enc)."""
+
+    def __init__(self, d_in: int, d_out: int, mult: int = 2) -> None:
+        super().__init__()
+        d_hidden = d_in * mult
+        self.norm = RMSNorm(d_in, eps=1e-5)
+        self.fc1 = nn.Linear(d_in, d_hidden)
         self.act = nn.GELU()
-        self.fc2 = nn.Linear(d_hidden, d_model, bias=True, **factory_kwargs)
+        self.fc2 = nn.Linear(d_hidden, d_out)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         return self.fc2(self.act(self.fc1(self.norm(h))))
 
 
-class MambaBackbone(nn.Module):
+class HNetWorldModel(nn.Module):
     """
-    Stack of Mamba-2 blocks operating in H-Net's packed mode `(T, D)` with `cu_seqlens`
-    and `seq_idx`, matching `hnet.modules.isotropic.Isotropic` for Mamba-only stages.
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        n_layers: int,
-        ssm_cfg: dict,
-        device=None,
-        dtype=None,
-    ) -> None:
-        super().__init__()
-        factory_kwargs = {"device": device, "dtype": dtype}
-        self.d_model = d_model
-        self.n_layers = n_layers
-        self.layers = nn.ModuleList(
-            [
-                create_block(
-                    arch="m",
-                    d_model=d_model,
-                    d_intermediate=0,
-                    ssm_cfg=ssm_cfg,
-                    attn_cfg={},
-                    layer_idx=i,
-                    residual_in_fp32=True,
-                    **factory_kwargs,
-                )
-                for i in range(n_layers)
-            ]
-        )
-        self.rmsnorm = RMSNorm(d_model, eps=1e-5, **factory_kwargs)
-
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        seq_idx = get_seq_idx(cu_seqlens, device=hidden_states.device)
-        mixer_kwargs = {"seq_idx": seq_idx}
-
-        # Mamba expects (1, T, D) in packed mode
-        h = hidden_states.unsqueeze(0)
-        residual = None
-        for layer in self.layers:
-            h, residual = layer(h, residual, mixer_kwargs=mixer_kwargs)
-
-        h = self.rmsnorm(h, residual=residual, prenorm=False, residual_in_fp32=True)
-        return h.squeeze(0)
-
-
-def _apply_rotary_1d(x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor) -> torch.Tensor:
-    """
-    Applies 1D Rotary Positional Embedding (RoPE) to x of shape (T, D_half) using
-    integer positions (T,) and inverse frequencies (D_half // 2,).
-    """
-    angles = positions.float().unsqueeze(-1) * inv_freq.unsqueeze(0)  # (T, D_half // 2)
-    cos = torch.cos(angles).to(x.dtype)
-    sin = torch.sin(angles).to(x.dtype)
-    x_even = x[..., 0::2]
-    x_odd = x[..., 1::2]
-    out_even = x_even * cos - x_odd * sin
-    out_odd = x_even * sin + x_odd * cos
-    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
-
-
-class PositionAwareBoundaryEncoder(nn.Module):
-    """
-    Combines all Stage-1 ENCODER outputs z^(1) strictly within each detected boundary
-    [s, e] into a single Stage-2 token representation z^(2) while preserving exact
-    token order and length information:
-
-      1. Compute within-section forward position `rel_pos` (0, 1, ..., L-1) and
-         reverse position `rev_pos` (L-1, ..., 1, 0) for every token.
-      2. Bind positions multiplicatively via dual RoPE (forward RoPE on first half
-         of channels, reverse RoPE on second half) so order ("cat" vs "act") and
-         prefix/suffix positions are preserved with zero cross-boundary leakage.
-      3. Apply a per-token nonlinear SwiGLU mixer so position-bound features interact
-         nonlinearly before aggregation.
-      4. Aggregate tokens within each boundary via BOTH learned segment attention
-         pooling AND length-scaled sum pooling (`sum / sqrt(len)`), preserving
-         token-count distinctions ("a" vs "aa").
-      5. Project (2 * d_in -> d_out) and apply a residual Stage-2 Encoder MLP.
+    H-Net Visual World Model with Latent Actions, SIGReg, and Gradient-Based Planning.
     """
 
     def __init__(
         self,
-        d_in: int,
-        d_out: int,
-        encoder_mult: int = 2,
-        rope_base: float = 10000.0,
-        device=None,
-        dtype=None,
-    ) -> None:
-        super().__init__()
-        assert d_in % 4 == 0, f"d_in ({d_in}) must be divisible by 4 for dual RoPE"
-        factory_kwargs = {"device": device, "dtype": dtype}
-        self.d_in = d_in
-        self.d_out = d_out
-
-        # Inverse frequencies for dual RoPE (each half has d_in // 2 dims -> d_in // 4 pairs)
-        inv_freq = 1.0 / (
-            rope_base ** (torch.arange(0, d_in // 2, 2, device=device, dtype=torch.float32) / (d_in // 2))
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-        # Per-token position-bound nonlinear feature mixer (strictly per-token, zero cross-boundary leakage)
-        self.pre_norm = RMSNorm(d_in, eps=1e-5, **factory_kwargs)
-        self.token_mlp = SwiGLU(
-            d_in,
-            d_intermediate=d_in * 2,
-            bias=False,
-            multiple_of=64,
-            **factory_kwargs,
-        )
-
-        # Learned attention-pooling scorer within each boundary
-        self.attn_score = nn.Linear(d_in, 1, bias=True, **factory_kwargs)
-
-        # Combine [attn_pool, scaled_sum_pool] -> Stage-2 dimension + Stage-2 Encoder MLP
-        self.combine_proj = nn.Linear(2 * d_in, d_out, bias=True, **factory_kwargs)
-        self.enc_norm = RMSNorm(d_out, eps=1e-5, **factory_kwargs)
-        self.enc_mlp = SwiGLU(
-            d_out,
-            d_intermediate=d_out * encoder_mult,
-            bias=False,
-            multiple_of=64,
-            **factory_kwargs,
-        )
-
-    def forward(
-        self,
-        z_in: torch.Tensor,
-        boundary_mask: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """
-        Args:
-            z_in: (T, d_in) packed Stage-1 encoder representations (NOT Mamba states).
-            boundary_mask: (T,) bool mask; True at start of every section (and every sequence start).
-            cu_seqlens: (B + 1,) int/long cumulative sequence lengths.
-
-        Returns:
-            z_out: (T_next, d_out) packed Stage-2 encoder representations.
-            next_cu_seqlens: (B + 1,) cumulative sequence lengths after combining.
-            next_max_seqlen: int maximum section count in the batch.
-        """
-        T, D = z_in.shape
-        device = z_in.device
-
-        # Map each token to its section ID in [0, T_next - 1]
-        section_id = boundary_mask.cumsum(dim=0) - 1  # (T,)
-        section_starts = torch.nonzero(boundary_mask, as_tuple=False).squeeze(-1)  # (T_next,)
-        T_next = int(section_starts.shape[0])
-
-        # Compute section lengths and next_cu_seqlens (exact H-Net packed convention)
-        section_ends = torch.cat(
-            [section_starts[1:], torch.tensor([T], device=device, dtype=torch.long)],
-            dim=0,
-        )
-        section_lens = section_ends - section_starts  # (T_next,) >= 1
-
-        next_cu_seqlens = F.pad(
-            boundary_mask.cumsum(dim=0)[cu_seqlens[1:] - 1],
-            (1, 0),
-        )
-        next_max_seqlen = int((next_cu_seqlens[1:] - next_cu_seqlens[:-1]).max().item())
-
-        # Within-section forward & reverse positions (strictly local to each boundary)
-        token_idx = torch.arange(T, device=device, dtype=torch.long)
-        rel_pos = token_idx - section_starts[section_id]                      # 0, 1, ..., L_k - 1
-        rev_pos = (section_lens[section_id] - 1) - rel_pos                    # L_k - 1, ..., 1, 0
-
-        # Dual RoPE position binding on z_in
-        inv_freq = self.inv_freq.to(device=device)
-        z_fwd, z_bwd = z_in.chunk(2, dim=-1)
-        z_pos = torch.cat(
-            [
-                _apply_rotary_1d(z_fwd, rel_pos, inv_freq),
-                _apply_rotary_1d(z_bwd, rev_pos, inv_freq),
-            ],
-            dim=-1,
-        )
-
-        # Nonlinear per-token transform so order-bound features mix before pooling
-        u = z_pos + self.token_mlp(self.pre_norm(z_pos))  # (T, D)
-
-        # Numerically stable segment attention pooling in fp32 (out-of-place index_add for autograd)
-        scores = self.attn_score(u).squeeze(-1).float()  # (T,)
-        sec_max = torch.full((T_next,), -1e9, device=device, dtype=torch.float32)
-        sec_max.scatter_reduce_(0, section_id, scores.detach(), reduce="amax", include_self=True)
-        exp_scores = torch.exp(scores - sec_max[section_id])
-        sec_sum_exp = torch.zeros(T_next, device=device, dtype=torch.float32).index_add(
-            0, section_id, exp_scores
-        )
-        attn_weights = exp_scores / sec_sum_exp[section_id].clamp(min=1e-8)
-
-        u_fp32 = u.float()
-        attn_pool = torch.zeros(T_next, D, device=device, dtype=torch.float32).index_add(
-            0, section_id, u_fp32 * attn_weights.unsqueeze(-1)
-        )
-        sum_pool = torch.zeros(T_next, D, device=device, dtype=torch.float32).index_add(
-            0, section_id, u_fp32
-        )
-        scaled_sum_pool = sum_pool / section_lens.float().clamp(min=1.0).sqrt().unsqueeze(-1)
-
-        # Combine pooled features and run Stage-2 Encoder MLP
-        combined = torch.cat([attn_pool, scaled_sum_pool], dim=-1).to(z_in.dtype)  # (T_next, 2 * D)
-        proj = self.combine_proj(combined)
-        z_out = proj + self.enc_mlp(self.enc_norm(proj))
-
-        return z_out, next_cu_seqlens, next_max_seqlen
-
-
-class HNetPlannerStage(nn.Module):
-    """
-    One hierarchical JEPA stage:
-      - Applies SIGReg on the context-free encoder representations `z`.
-      - Runs Mamba-2 on `z` to produce causal context `h`.
-      - Predicts the NEXT token's encoder representation `z_t` from `h_{t-1}` via MSE.
-      - Marks a boundary at `t` iff per-token MSE `e_t >= mean(e)` (plus sequence starts).
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        n_layers: int,
-        ssm_cfg: dict,
-        predictor_mult: int = 1,
-        sigreg_slices: int = 256,
-        sigreg_points: int = 17,
-        sigreg_t_max: float = 3.0,
-        sigreg_scale_by_n: bool = False,
-        sigreg_slice_chunk_size: int = 128,
-        sigreg_weight: float = 5.0,
-        detach_targets: bool = False,
-        device=None,
-        dtype=None,
-    ) -> None:
-        super().__init__()
-        factory_kwargs = {"device": device, "dtype": dtype}
-        self.d_model = d_model
-        self.sigreg_weight = sigreg_weight
-        self.detach_targets = detach_targets
-
-        self.backbone = MambaBackbone(
-            d_model=d_model,
-            n_layers=n_layers,
-            ssm_cfg=ssm_cfg,
-            **factory_kwargs,
-        )
-        self.predictor = NextTokenPredictor(
-            d_model=d_model,
-            mult=predictor_mult,
-            **factory_kwargs,
-        )
-        self.sigreg = SIGReg(
-            num_slices=sigreg_slices,
-            num_points=sigreg_points,
-            t_max=sigreg_t_max,
-            scale_by_n=sigreg_scale_by_n,
-            slice_chunk_size=sigreg_slice_chunk_size,
-        )
-
-    def forward(
-        self,
-        z: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
-    ) -> StageOutput:
-        T, D = z.shape
-        device = z.device
-
-        # SIGReg applied on the ENCODER representations z (prevents representation collapse)
-        sigreg_loss = self.sigreg(z)
-
-        # Causal Mamba processes z -> hidden states h
-        h = self.backbone(z, cu_seqlens=cu_seqlens)  # (T, D)
-
-        # Sequence starts have no previous token in the same sequence; all other tokens
-        # across all sequences in the batch are predicted from h_{t-1} against z_t.
-        is_seq_start = torch.zeros(T, dtype=torch.bool, device=device)
-        is_seq_start[cu_seqlens[:-1]] = True
-        valid_mask = ~is_seq_start
-        valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-
-        token_mse = torch.zeros(T, device=device, dtype=torch.float32)
-        boundary_mask = is_seq_start.clone()
-
-        if valid_idx.numel() > 0:
-            h_prev = h[valid_idx - 1]
-            z_target = z[valid_idx].detach() if self.detach_targets else z[valid_idx]
-            pred_z = self.predictor(h_prev)
-
-            # Per-token MSE predicting next encoder representation z_t (in fp32 for T4 stability)
-            per_token_mse = (pred_z.float() - z_target.float()).square().mean(dim=-1)
-            mse_loss = per_token_mse.mean()
-
-            # Boundary detection: e_t >= average token MSE -> boundary, else no boundary
-            threshold = mse_loss.detach()
-            per_token_mse_det = per_token_mse.detach()
-            token_mse[valid_idx] = per_token_mse_det
-            boundary_mask[valid_idx] = per_token_mse_det >= threshold
-
-            with torch.no_grad():
-                z_f = z.float()
-                z_std = z_f.std()
-                z_norm = z_f.norm(dim=-1).mean()
-                cos_sim_adj = F.cosine_similarity(
-                    z[valid_idx].float(), z[valid_idx - 1].float(), dim=-1
-                ).mean()
-        else:
-            # Degenerate case where every sequence has length 1:
-            # keep predictor & backbone in graph so DDP never sees unused params.
-            dummy_pred = self.predictor(h)
-            mse_loss = (dummy_pred.float().sum() + h.float().sum()) * 0.0
-            with torch.no_grad():
-                z_f = z.float()
-                z_std = z_f.std() if T > 1 else torch.zeros((), device=device, dtype=torch.float32)
-                z_norm = z_f.norm(dim=-1).mean()
-            cos_sim_adj = torch.zeros((), device=device, dtype=torch.float32)
-
-        total_loss = mse_loss + self.sigreg_weight * sigreg_loss
-        boundary_rate = boundary_mask.float().mean().detach()
-
-        return StageOutput(
-            encoder_states=z,
-            mamba_states=h,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            mse_loss=mse_loss,
-            sigreg_loss=sigreg_loss,
-            total_loss=total_loss,
-            token_mse=token_mse,
-            boundary_mask=boundary_mask,
-            boundary_rate=boundary_rate,
-            z_std=z_std,
-            z_norm=z_norm,
-            cos_sim_adj=cos_sim_adj,
-        )
-
-
-class HNetPlanner(nn.Module):
-    """
-    2-stage H-Net-inspired hierarchical JEPA predictive tokenizer.
-    """
-
-    def __init__(
-        self,
-        config: HNetPlannerConfig,
+        config: HNetWorldModelConfig,
         device=None,
         dtype=None,
     ) -> None:
@@ -465,128 +293,449 @@ class HNetPlanner(nn.Module):
         self.config = config
         factory_kwargs = {"device": device, "dtype": dtype}
 
-        d1, d2 = config.d_model
-        n1, n2 = config.n_layers
-        ssm_dict = {
-            "d_conv": config.ssm_cfg.d_conv,
-            "expand": config.ssm_cfg.expand,
-            "d_state": config.ssm_cfg.d_state,
-            "headdim": config.ssm_cfg.headdim,
-            "chunk_size": config.ssm_cfg.chunk_size,
-            "use_mamba_ssm": config.ssm_cfg.use_mamba_ssm,
-        }
-
-        # Stage 1: Byte Encoder -> SIGReg(z_1) -> Mamba-2 -> Predictor(h_1 -> next z_1)
-        self.byte_encoder = ByteMLPEncoder(
-            vocab_size=config.vocab_size,
-            d_model=d1,
-            mult=config.byte_encoder_mult,
-            **factory_kwargs,
+        self.char_encoder = CharImageEncoder(
+            in_channels=config.img_channels,
+            channels=tuple(config.enc_channels),  # type: ignore[arg-type]
+            d_enc=config.d_enc,
         )
-        self.stage1 = HNetPlannerStage(
-            d_model=d1,
-            n_layers=n1,
-            ssm_cfg=ssm_dict,
-            predictor_mult=config.predictor_mult,
-            sigreg_slices=config.sigreg_slices,
-            sigreg_points=config.sigreg_points,
-            sigreg_t_max=config.sigreg_t_max,
-            sigreg_scale_by_n=config.sigreg_scale_by_n,
-            sigreg_slice_chunk_size=config.sigreg_slice_chunk_size,
-            sigreg_weight=config.sigreg_weight_stage1,
-            detach_targets=config.detach_targets,
-            **factory_kwargs,
+        self.sigreg = SIGReg(
+            num_slices=config.sigreg_slices,
+            num_points=config.sigreg_points,
+            t_max=config.sigreg_t_max,
+            scale_by_n=config.sigreg_scale_by_n,
+            slice_chunk_size=config.sigreg_slice_chunk_size,
+        )
+        self.action_encoder = LatentActionEncoder(
+            d_enc=config.d_enc,
+            d_action=config.d_action,
+            hidden_dim=config.action_hidden_dim,
+            logvar_min=config.action_logvar_min,
+            logvar_max=config.action_logvar_max,
+            free_bits=config.kl_free_bits,
         )
 
-        # Position-aware intra-boundary combiner + Stage-2 Encoder (combines z_1, NOT h_1!)
-        self.stage2_encoder = PositionAwareBoundaryEncoder(
-            d_in=d1,
-            d_out=d2,
-            encoder_mult=config.stage2_encoder_mult,
+        # Concatenate [z_t; a_t] before feeding into the H-Net chunker/compressor.
+        # When d_enc + d_action == d_model[0] (default: 384 + 128 = 512), no projection is needed.
+        concat_dim = config.d_enc + config.d_action
+        d_hnet_in = config.d_model[0]
+        if concat_dim == d_hnet_in:
+            self.input_proj: nn.Module = nn.Identity()
+        else:
+            self.input_proj = nn.Linear(concat_dim, d_hnet_in)
+
+        hnet_cfg = config.to_hnet_config()
+        self.backbone = HNet(
+            config=hnet_cfg,
+            stage_idx=0,
             **factory_kwargs,
         )
-
-        # Stage 2: SIGReg(z_2) -> Mamba-2 -> Predictor(h_2 -> next z_2)
-        self.stage2 = HNetPlannerStage(
-            d_model=d2,
-            n_layers=n2,
-            ssm_cfg=ssm_dict,
-            predictor_mult=config.predictor_mult,
-            sigreg_slices=config.sigreg_slices,
-            sigreg_points=config.sigreg_points,
-            sigreg_t_max=config.sigreg_t_max,
-            sigreg_scale_by_n=config.sigreg_scale_by_n,
-            sigreg_slice_chunk_size=config.sigreg_slice_chunk_size,
-            sigreg_weight=config.sigreg_weight_stage2,
-            detach_targets=config.detach_targets,
-            **factory_kwargs,
+        self.predictor = NextStatePredictor(
+            d_in=d_hnet_in,
+            d_out=config.d_enc,
+            mult=config.predictor_mult,
         )
 
         self.init_weights()
 
     def init_weights(self, initializer_range: float = 0.02) -> None:
-        nn.init.normal_(self.byte_encoder.embedding.weight, mean=0.0, std=1.0)
-        for name, m in self.named_modules():
-            if isinstance(m, nn.Linear):
-                if getattr(m.weight, "_no_reinit", False):
-                    continue
-                if "out_proj" in name or "fc2" in name:
-                    n_res = max(1, sum(self.config.n_layers))
-                    nn.init.normal_(m.weight, mean=0.0, std=initializer_range / (n_res ** 0.5))
-                else:
-                    nn.init.normal_(m.weight, mean=0.0, std=initializer_range)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
+        self.backbone._init_weights(initializer_range=initializer_range)
+        # Initialize action logvar head near 0 so initial q(a|z_t, z_{t+1}) starts close to N(0, I)
+        nn.init.normal_(self.action_encoder.mu_head.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.action_encoder.mu_head.bias)
+        nn.init.normal_(self.action_encoder.logvar_head.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.action_encoder.logvar_head.bias)
 
     def mamba_backend(self) -> str:
-        return self.stage1.backbone.layers[0].mixer.backend
+        for m in self.backbone.modules():
+            if isinstance(m, Mamba2Wrapper):
+                return m.backend
+        return "attn_only"
+
+    def encode_images(self, images: torch.Tensor, chunk_size: int = 2048) -> torch.Tensor:
+        """
+        Encodes character images of shape `(..., C, H, W)` into `(..., d_enc)`.
+        Accepts uint8 `[0, 255]` or float `[-1, 1]` tensors.
+        """
+        orig_shape = images.shape[:-3]
+        C, H, W = images.shape[-3:]
+        flat = normalize_image_batch(images.reshape(-1, C, H, W))
+        N = flat.shape[0]
+
+        if N <= chunk_size:
+            z = self.char_encoder(flat)
+        else:
+            parts = [self.char_encoder(flat[i : i + chunk_size]) for i in range(0, N, chunk_size)]
+            z = torch.cat(parts, dim=0)
+        return z.reshape(*orig_shape, self.config.d_enc)
+
+    def predict_sequence(
+        self,
+        z_seq: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> Tuple[torch.Tensor, List[RoutingModuleOutput]]:
+        """
+        Concatenates `[z_seq; actions]` and runs H-Net (encoder -> chunker/compressor ->
+        main_network -> dechunker -> decoder) + NextStatePredictor to predict the next
+        character representation for every step.
+
+        Args:
+            z_seq: `(B, T, d_enc)`
+            actions: `(B, T, d_action)`
+
+        Returns:
+            pred_z_next: `(B, T, d_enc)`
+            bpred_outputs: list of `RoutingModuleOutput` from each H-Net chunking stage
+        """
+        B, T, _ = z_seq.shape
+        device = z_seq.device
+
+        # Concatenate state representation with the latent action before sending to H-Net
+        u = torch.cat([z_seq, actions.to(dtype=z_seq.dtype)], dim=-1)  # (B, T, d_enc + d_action)
+        u = self.input_proj(u)                                          # (B, T, d_model[0])
+
+        u_packed = u.reshape(B * T, -1)
+        cu_seqlens = torch.arange(B + 1, device=device, dtype=torch.long) * T
+        h_out, bpred_outputs = self.backbone(
+            u_packed,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=int(T),
+        )
+        h_out = h_out.reshape(B, T, -1)
+        pred_z_next = self.predictor(h_out)
+        return pred_z_next, bpred_outputs
 
     def forward(
         self,
-        input_ids: torch.Tensor,
-        cu_seqlens: Optional[torch.Tensor] = None,
-    ) -> HNetPlannerOutput:
+        images: torch.Tensor,
+        kl_weight_override: Optional[float] = None,
+    ) -> WorldModelOutput:
         """
+        Training forward pass.
+
         Args:
-            input_ids: Either (B, L) byte IDs (0..255), or packed (T,) byte IDs when
-                `cu_seqlens` is explicitly passed.
-            cu_seqlens: Optional (B + 1,) cumulative lengths for packed 1D input_ids.
+            images: `(B, L, 3, H, W)` rendered character sequence images (`L >= 2`),
+                uint8 `[0, 255]` or float `[-1, 1]`.
+            kl_weight_override: Optional scheduled KL weight (for KL warmup).
         """
-        if input_ids.dim() == 2:
-            B, L = input_ids.shape
-            z1 = self.byte_encoder(input_ids).reshape(B * L, -1)
-            cu_seqlens = torch.arange(B + 1, device=input_ids.device, dtype=torch.long) * L
-            max_seqlen = L
-        elif input_ids.dim() == 1:
-            assert cu_seqlens is not None, "cu_seqlens required for 1D packed input_ids"
-            z1 = self.byte_encoder(input_ids)
-            cu_seqlens = cu_seqlens.to(device=input_ids.device, dtype=torch.long)
-            max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+        assert images.dim() == 5, f"Expected (B, L, C, H, W), got {tuple(images.shape)}"
+        B, L = images.shape[:2]
+        assert L >= 2, f"Sequence length must be >= 2 for next-state prediction, got {L}"
+
+        # 1. Encode every character image independently
+        z = self.encode_images(images)  # (B, L, d_enc)
+
+        # 2. SIGReg on encoder representations z to prevent collapse
+        sigreg_loss = self.sigreg(z)
+
+        # 3. Extract variational latent actions from consecutive pairs (z_t, z_{t+1})
+        z_curr = z[:, :-1]  # (B, L-1, d_enc)
+        z_next = z[:, 1:]   # (B, L-1, d_enc)
+        actions, action_mu, action_std, kl_loss, kl_nats_raw, kl_per_dim = self.action_encoder(
+            z_curr, z_next, sample=self.training
+        )
+
+        # 4. Concatenate [z_t; a_t] -> H-Net chunker/compressor -> predict next representation z_{t+1}
+        pred_z_next, bpred_outputs = self.predict_sequence(z_curr, actions)
+
+        # 5. MSE loss (computed in fp32 for T4 numerical stability)
+        z_target = z_next.detach() if self.config.detach_targets else z_next
+        mse_loss = (pred_z_next.float() - z_target.float()).square().mean()
+
+        # 6. H-Net load balancing / target compression ratio loss
+        if bpred_outputs:
+            ratio_losses = []
+            boundary_rates = []
+            for idx, bp in enumerate(bpred_outputs):
+                target_n = self.config.target_compression[
+                    min(idx, len(self.config.target_compression) - 1)
+                ]
+                ratio_losses.append(_load_balancing_loss(bp, N=target_n))
+                boundary_rates.append(bp.boundary_mask.float().mean().detach())
+            ratio_loss = torch.stack(ratio_losses).mean()
         else:
-            raise ValueError(f"Expected 1D or 2D input_ids, got shape {input_ids.shape}")
+            ratio_loss = torch.zeros((), device=z.device, dtype=torch.float32)
+            boundary_rates = []
 
-        # Stage 1: SIGReg(z1) + Mamba(z1) -> predict next z1 + MSE-threshold boundaries
-        stage1_out = self.stage1(z1, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
-
-        # Combine Stage-1 ENCODER outputs z1 strictly within each boundary -> Stage-2 Encoder -> z2
-        z1_for_stage2 = z1.detach() if self.config.detach_between_stages else z1
-        z2, stage2_cu_seqlens, stage2_max_seqlen = self.stage2_encoder(
-            z1_for_stage2,
-            stage1_out.boundary_mask,
-            cu_seqlens=cu_seqlens,
+        eff_kl_weight = (
+            float(kl_weight_override)
+            if kl_weight_override is not None
+            else float(self.config.kl_weight)
+        )
+        total_loss = (
+            mse_loss
+            + self.config.sigreg_weight * sigreg_loss
+            + eff_kl_weight * kl_loss
+            + self.config.ratio_loss_weight * ratio_loss
         )
 
-        # Stage 2: SIGReg(z2) + Mamba(z2) -> predict next z2 + Stage-2 boundaries
-        stage2_out = self.stage2(
-            z2,
-            cu_seqlens=stage2_cu_seqlens,
-            max_seqlen=stage2_max_seqlen,
-        )
+        # Collapse & action health diagnostics
+        with torch.no_grad():
+            z_f = z.float()
+            z_std = z_f.std()
+            z_norm = z_f.norm(dim=-1).mean()
+            cos_sim_adj = F.cosine_similarity(
+                z_next.float(), z_curr.float(), dim=-1
+            ).mean()
+            action_mu_norm = action_mu.norm(dim=-1).mean()
+            action_std_mean = action_std.mean()
 
-        total_loss = stage1_out.total_loss + self.config.stage2_loss_weight * stage2_out.total_loss
-
-        return HNetPlannerOutput(
+        return WorldModelOutput(
             total_loss=total_loss,
-            stage1=stage1_out,
-            stage2=stage2_out,
+            mse_loss=mse_loss,
+            sigreg_loss=sigreg_loss,
+            kl_loss=kl_loss,
+            kl_nats_raw=kl_nats_raw,
+            kl_per_dim=kl_per_dim,
+            ratio_loss=ratio_loss,
+            effective_kl_weight=eff_kl_weight,
+            pred_z_next=pred_z_next,
+            z_all=z,
+            actions=actions,
+            action_mu=action_mu,
+            action_std=action_std,
+            bpred_outputs=bpred_outputs,
+            boundary_rates=boundary_rates,
+            z_std=z_std,
+            z_norm=z_norm,
+            cos_sim_adj=cos_sim_adj,
+            action_mu_norm=action_mu_norm,
+            action_std_mean=action_std_mean,
         )
+
+    def rollout(
+        self,
+        z_prompt: torch.Tensor,
+        a_prompt: torch.Tensor,
+        a_plan: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Differentiable autoregressive rollout over a horizon `H = a_plan.shape[1]`.
+
+        At rollout step `k = 0..H-1`:
+          - Feeds known prompt states + previously predicted states `[z_0..z_{P+k-1}]`
+            concatenated with `[a_prompt, a_plan[:, :k+1]]` through H-Net.
+          - Extracts the predicted next state `z_hat_{P+k}` from the final timestep.
+
+        Args:
+            z_prompt: `(B, P, d_enc)` encoded initial prompt sequence (`P >= 1`).
+            a_prompt: `(B, P - 1, d_action)` latent actions for prompt transitions.
+            a_plan: `(B, H, d_action)` optimizable latent action variables for horizon `H`.
+
+        Returns:
+            pred_traj: `(B, H, d_enc)` predicted latent states over the horizon (differentiable w.r.t. `a_plan`).
+        """
+        H = a_plan.shape[1]
+        z_seq = z_prompt
+        preds: List[torch.Tensor] = []
+
+        for k in range(H):
+            if a_prompt.shape[1] > 0:
+                a_seq = torch.cat([a_prompt, a_plan[:, : k + 1]], dim=1)
+            else:
+                a_seq = a_plan[:, : k + 1]
+            pred_all, _ = self.predict_sequence(z_seq, a_seq)
+            z_next_hat = pred_all[:, -1:, :]  # (B, 1, d_enc)
+            preds.append(z_next_hat)
+            z_seq = torch.cat([z_seq, z_next_hat], dim=1)
+
+        return torch.cat(preds, dim=1)  # (B, H, d_enc)
+
+    @staticmethod
+    def decode_nearest_neighbor(
+        pred_states: torch.Tensor,
+        z_codebook: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Decodes predicted latent states `(B, T, d_enc)` to character indices `(B, T)`
+        by Euclidean nearest-neighbor search against each sample's same-font codebook
+        `z_codebook` of shape `(B, V, d_enc)`.
+        """
+        dists = torch.cdist(pred_states.float(), z_codebook.float(), p=2.0)  # (B, T, V)
+        return dists.argmin(dim=-1)  # (B, T)
+
+    def plan_to_goal(
+        self,
+        prompt_images: torch.Tensor,
+        goal_images: torch.Tensor,
+        codebook_images: torch.Tensor,
+        inter_len: int,
+        inter_images: Optional[torch.Tensor] = None,
+        plan_steps: Optional[int] = None,
+        plan_lr: Optional[float] = None,
+        plan_prior_weight: Optional[float] = None,
+    ) -> PlanningEvalResult:
+        """
+        Gradient-based latent-action planning evaluation:
+          1. Encode prompt, goal, and the 95-character same-font codebook.
+          2. Initialize horizon actions `a_plan in R^{B x (inter_len + goal_len) x d_action}`.
+          3. Optimize `a_plan` via Adam through the autoregressive H-Net rollout to minimize
+             MSE between the final `goal_len` predicted states and the encoded goal sequence.
+          4. Decode both intermediate and goal predicted states via nearest-neighbor lookup
+             against the same-font encoded codebook.
+        """
+        steps = int(plan_steps if plan_steps is not None else self.config.plan_steps)
+        lr = float(plan_lr if plan_lr is not None else self.config.plan_lr)
+        prior_w = float(
+            plan_prior_weight if plan_prior_weight is not None else self.config.plan_prior_weight
+        )
+
+        B, P = prompt_images.shape[:2]
+        G = goal_images.shape[1]
+        H = inter_len + G
+        device = next(self.parameters()).device
+
+        was_training = self.training
+        saved_req_grad = [p.requires_grad for p in self.parameters()]
+
+        try:
+            self.eval()
+            for p in self.parameters():
+                p.requires_grad_(False)
+
+            with torch.no_grad():
+                z_prompt = self.encode_images(prompt_images.to(device=device)).float()
+                z_goal = self.encode_images(goal_images.to(device=device)).float()
+                z_codebook = self.encode_images(codebook_images.to(device=device)).float()
+                z_inter_true = (
+                    self.encode_images(inter_images.to(device=device)).float()
+                    if inter_images is not None
+                    else None
+                )
+
+                if P >= 2:
+                    a_prompt = self.action_encoder.encode_mean(
+                        z_prompt[:, :-1], z_prompt[:, 1:]
+                    ).float()
+                else:
+                    a_prompt = torch.empty(
+                        B, 0, self.config.d_action, device=device, dtype=torch.float32
+                    )
+
+            # Initialize optimizable action variables at prior mean 0
+            a_plan = torch.zeros(
+                B, H, self.config.d_action, device=device, dtype=torch.float32, requires_grad=True
+            )
+
+            # Baseline rollout before action optimization
+            with torch.no_grad():
+                pred_init = self.rollout(z_prompt, a_prompt, a_plan).float()
+                goal_sq_init = (pred_init[:, inter_len:] - z_goal).square().mean(dim=(1, 2))
+                goal_mse_per_sample_init = [float(v) for v in goal_sq_init.tolist()]
+                goal_mse_init = float(goal_sq_init.mean().item())
+                inter_mse_init = (
+                    float((pred_init[:, :inter_len] - z_inter_true).square().mean().item())
+                    if (z_inter_true is not None and inter_len > 0)
+                    else None
+                )
+                pred_ids_init = self.decode_nearest_neighbor(pred_init, z_codebook)
+
+            # Optimize latent actions with gradient descent (Adam) in fp32
+            plan_opt = torch.optim.Adam([a_plan], lr=lr)
+            loss_curve: List[float] = [goal_mse_init]
+
+            with torch.enable_grad():
+                for _ in range(steps):
+                    plan_opt.zero_grad(set_to_none=True)
+                    pred_traj = self.rollout(z_prompt, a_prompt, a_plan)
+                    goal_loss = (pred_traj[:, inter_len:].float() - z_goal).square().mean()
+                    prior_loss = 0.5 * a_plan.square().mean()
+                    obj = goal_loss + prior_w * prior_loss
+                    obj.backward()
+                    plan_opt.step()
+                    loss_curve.append(float(goal_loss.item()))
+
+            # Final rollout & nearest-neighbor decoding in the exact same font/style
+            with torch.no_grad():
+                pred_final = self.rollout(z_prompt, a_prompt, a_plan).float()
+                goal_sq_final = (pred_final[:, inter_len:] - z_goal).square().mean(dim=(1, 2))
+                goal_mse_per_sample_final = [float(v) for v in goal_sq_final.tolist()]
+                goal_mse_final = float(goal_sq_final.mean().item())
+                inter_mse_final = (
+                    float((pred_final[:, :inter_len] - z_inter_true).square().mean().item())
+                    if (z_inter_true is not None and inter_len > 0)
+                    else None
+                )
+                pred_ids_final = self.decode_nearest_neighbor(pred_final, z_codebook)
+                action_norm_final = float(a_plan.detach().norm(dim=-1).mean().item())
+
+            ids_init_cpu = pred_ids_init.cpu().tolist()
+            ids_final_cpu = pred_ids_final.cpu().tolist()
+
+            decoded_inter_init = [ids_to_text(seq[:inter_len]) for seq in ids_init_cpu]
+            decoded_inter_final = [ids_to_text(seq[:inter_len]) for seq in ids_final_cpu]
+            decoded_goal_init = [ids_to_text(seq[inter_len:]) for seq in ids_init_cpu]
+            decoded_goal_final = [ids_to_text(seq[inter_len:]) for seq in ids_final_cpu]
+
+            return PlanningEvalResult(
+                goal_mse_init=goal_mse_init,
+                goal_mse_final=goal_mse_final,
+                goal_mse_per_sample_init=goal_mse_per_sample_init,
+                goal_mse_per_sample_final=goal_mse_per_sample_final,
+                inter_mse_init=inter_mse_init,
+                inter_mse_final=inter_mse_final,
+                pred_ids_init=pred_ids_init.cpu(),
+                pred_ids_final=pred_ids_final.cpu(),
+                decoded_inter_init=decoded_inter_init,
+                decoded_inter_final=decoded_inter_final,
+                decoded_goal_init=decoded_goal_init,
+                decoded_goal_final=decoded_goal_final,
+                action_norm_final=action_norm_final,
+                loss_curve=loss_curve,
+            )
+        finally:
+            for p, rg in zip(self.parameters(), saved_req_grad):
+                p.requires_grad_(rg)
+            self.train(was_training)
+
+    @torch.no_grad()
+    def evaluate_one_step(
+        self,
+        full_images: torch.Tensor,
+        full_char_ids: torch.Tensor,
+        codebook_images: torch.Tensor,
+    ) -> dict[str, float]:
+        """
+        Teacher-forced 1-step diagnostics on eval sequences:
+          - 1-step MSE and nearest-neighbor char accuracy WITH inferred latent action `mu(z_t, z_{t+1})`
+          - 1-step MSE and nearest-neighbor char accuracy WITH zero prior action `a_t = 0`
+          - Codebook self-decoding accuracy (verifies the image encoder separates characters cleanly)
+        """
+        was_training = self.training
+        self.eval()
+        try:
+            device = next(self.parameters()).device
+            z = self.encode_images(full_images.to(device=device)).float()
+            z_cb = self.encode_images(codebook_images.to(device=device)).float()
+            target_ids = full_char_ids[:, 1:].to(device=device)
+
+            z_curr, z_next = z[:, :-1], z[:, 1:]
+            a_mean = self.action_encoder.encode_mean(z_curr, z_next).float()
+            a_zero = torch.zeros_like(a_mean)
+
+            pred_with_act, _ = self.predict_sequence(z_curr, a_mean)
+            pred_zero_act, _ = self.predict_sequence(z_curr, a_zero)
+
+            mse_act = float((pred_with_act.float() - z_next).square().mean().item())
+            mse_zero = float((pred_zero_act.float() - z_next).square().mean().item())
+
+            nn_act = self.decode_nearest_neighbor(pred_with_act, z_cb)
+            nn_zero = self.decode_nearest_neighbor(pred_zero_act, z_cb)
+            nn_enc = self.decode_nearest_neighbor(z, z_cb)
+
+            acc_act = float((nn_act == target_ids).float().mean().item())
+            acc_zero = float((nn_zero == target_ids).float().mean().item())
+            acc_enc = float((nn_enc == full_char_ids.to(device=device)).float().mean().item())
+
+            return {
+                "eval/one_step_mse_with_action": mse_act,
+                "eval/one_step_mse_zero_action": mse_zero,
+                "eval/one_step_nn_acc_with_action": acc_act,
+                "eval/one_step_nn_acc_zero_action": acc_zero,
+                "eval/encoder_codebook_acc": acc_enc,
+            }
+        finally:
+            self.train(was_training)
+
+
+# Backward-compatible alias
+HNetPlanner = HNetWorldModel

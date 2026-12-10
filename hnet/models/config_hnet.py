@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import List, Union
+from typing import List, Optional, Union
 
 
 @dataclass
@@ -16,7 +16,9 @@ class SSMConfig:
     d_conv: int = 4
     expand: int = 2
     d_state: int = 128
-    chunk_size: int = 256
+    headdim: int = 64
+    chunk_size: int = 128
+    use_mamba_ssm: Optional[bool] = None
 
 
 @dataclass

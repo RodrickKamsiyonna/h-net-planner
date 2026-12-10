@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-DDP + WandB training script for H-Net Planner (2-Stage Delta-H Predictive Tokenizer
-with SIGReg on FineWeb-Edu), targeting Kaggle 2x T4 GPUs (as well as single-GPU / CPU).
+DDP + WandB training and gradient-based planning evaluation script for the
+H-Net Visual World Model Planner on FineWeb-Edu, targeting Kaggle 2x T4 GPUs
+(as well as single-GPU / A100 / CPU).
 
 Example (Kaggle 2x T4 DDP):
-    torchrun --standalone --nproc_per_node=2 train_planner.py \
-        --config configs/hnet_planner_2stage.json \
-        --seq-len 1024 \
+    NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 train_planner.py \
+        --config configs/hnet_world_model.json \
+        --seq-len 128 \
         --batch-size 4 \
         --grad-accum-steps 4 \
         --max-steps 20000 \
-        --viz-interval 500 \
+        --eval-interval 500 \
+        --wandb-log-interval 500 \
         --wandb-project hnet-planner
 """
 
@@ -27,31 +29,38 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
-from hnet.models.config_planner import HNetPlannerConfig
-from hnet.models.planner import HNetPlanner
+from hnet.models.config_planner import HNetWorldModelConfig
+from hnet.models.planner import HNetWorldModel
+from hnet.utils.char_render import FontLibrary
 from hnet.utils.data import (
-    FineWebEduByteDataset,
-    SyntheticByteDataset,
-    collect_probe_sequences,
+    EvalPlanningBatch,
+    FineWebEduCharImageDataset,
+    SyntheticCharImageDataset,
+    collect_eval_planning_batch,
 )
-from hnet.utils.viz import render_tokenization_ansi, render_tokenization_html
+from hnet.utils.viz import (
+    compute_planning_metrics,
+    make_char_sequence_strip_image,
+    render_planning_html,
+    render_planning_terminal,
+)
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train H-Net Planner (2-stage Delta-H tokenizer)")
+    p = argparse.ArgumentParser(description="Train H-Net Visual World Model Planner")
 
     # Model & config
-    p.add_argument("--config", type=str, default="configs/hnet_planner_2stage.json")
-    p.add_argument("--d-stage1", type=int, default=None, help="Override Stage 1 d_model")
-    p.add_argument("--d-stage2", type=int, default=None, help="Override Stage 2 d_model")
-    p.add_argument("--n-layers-stage1", type=int, default=None, help="Override Stage 1 layers")
-    p.add_argument("--n-layers-stage2", type=int, default=None, help="Override Stage 2 layers")
-    p.add_argument("--sigreg-weight-stage1", type=float, default=None)
-    p.add_argument("--sigreg-weight-stage2", type=float, default=None)
+    p.add_argument("--config", type=str, default="configs/hnet_world_model.json")
+    p.add_argument("--img-size", type=int, default=None, help="Override character image size (default 32)")
+    p.add_argument("--d-enc", type=int, default=None, help="Override character encoder embedding dim")
+    p.add_argument("--d-action", type=int, default=None, help="Override latent action dim (default 128)")
+    p.add_argument("--sigreg-weight", type=float, default=None)
     p.add_argument("--sigreg-slices", type=int, default=None)
-    p.add_argument("--stage2-loss-weight", type=float, default=None)
-    p.add_argument("--detach-between-stages", action="store_true", default=False)
-    p.add_argument("--detach-targets", action="store_true", default=False, help="Optional stop-grad on MSE targets")
+    p.add_argument("--kl-weight", type=float, default=None)
+    p.add_argument("--kl-warmup-steps", type=int, default=None)
+    p.add_argument("--kl-free-bits", type=float, default=None)
+    p.add_argument("--ratio-loss-weight", type=float, default=None)
+    p.add_argument("--detach-targets", action="store_true", default=False)
     p.add_argument(
         "--mamba-backend",
         type=str,
@@ -60,11 +69,13 @@ def parse_args() -> argparse.Namespace:
         help="Force Mamba-2 backend ('auto' uses mamba_ssm on CUDA if installed, else PureMamba2)",
     )
 
-    # Data
+    # Data & visual augmentations
     p.add_argument("--dataset-name", type=str, default="HuggingFaceFW/fineweb-edu")
     p.add_argument("--dataset-config", type=str, default="sample-10BT")
-    p.add_argument("--seq-len", type=int, default=1024, help="Training byte sequence length")
+    p.add_argument("--seq-len", type=int, default=128, help="Training character sequence length")
     p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--fonts-dir", type=str, nargs="*", default=None, help="Optional extra font directories")
+    p.add_argument("--pixel-noise-std", type=float, default=0.015, help="Optional GPU Gaussian pixel noise std")
     p.add_argument("--synthetic-data", action="store_true", help="Use offline synthetic text")
 
     # Optimization
@@ -79,22 +90,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", type=str, choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     p.add_argument("--seed", type=int, default=42)
 
-    # Logging, visualization & checkpoints
-    p.add_argument("--log-interval", type=int, default=10)
-    p.add_argument("--viz-interval", type=int, default=500, help="Log tokenization HTML every N steps")
-    p.add_argument("--viz-num-seqs", type=int, default=10, help="Number of corpus sequences to visualize")
-    p.add_argument(
-        "--viz-print-seqs",
-        type=int,
-        default=2,
-        help="Number of probe sequences to print with ANSI colors in terminal (0=all, -1=disable)",
-    )
-    p.add_argument(
-        "--viz-print-bytes",
-        type=int,
-        default=0,
-        help="Max bytes per sequence printed in terminal (0=full sequence)",
-    )
+    # Planning evaluation (every 500 steps by default)
+    p.add_argument("--eval-interval", type=int, default=500, help="Run planning eval every N steps")
+    p.add_argument("--eval-num-seqs", type=int, default=6, help="Number of held-out sequences for planning eval")
+    p.add_argument("--prompt-len", type=int, default=None, help="Prompt length for planning eval")
+    p.add_argument("--inter-len", type=int, default=None, help="Intermediate horizon length to plan")
+    p.add_argument("--goal-len", type=int, default=None, help="Goal sequence length to achieve")
+    p.add_argument("--plan-steps", type=int, default=None, help="Action optimization iterations during eval")
+    p.add_argument("--plan-lr", type=float, default=None, help="Action optimization learning rate during eval")
+    p.add_argument("--plan-prior-weight", type=float, default=None, help="Prior L2 regularization on planned actions")
+
+    # Logging & checkpoints
+    p.add_argument("--log-interval", type=int, default=50, help="Stdout print interval (steps)")
+    p.add_argument("--wandb-log-interval", type=int, default=500, help="WandB scalar logging interval (steps)")
     p.add_argument("--save-interval", type=int, default=2000)
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
@@ -185,6 +193,14 @@ def get_cosine_lr(step: int, max_steps: int, warmup_steps: int, lr: float, min_l
     return min_lr + (lr - min_lr) * cosine
 
 
+def get_kl_weight(step: int, target_kl_weight: float, kl_warmup_steps: int) -> float:
+    if kl_warmup_steps <= 0 or step >= kl_warmup_steps:
+        return target_kl_weight
+    # Ramp smoothly from 10% to 100% of target KL weight (avoids step-0 copying AND posterior collapse)
+    frac = 0.1 + 0.9 * (float(step) / float(max(1, kl_warmup_steps)))
+    return target_kl_weight * frac
+
+
 def reduce_metrics_dict(metrics: dict[str, float], device: torch.device, world_size: int) -> dict[str, float]:
     if world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
         return metrics
@@ -195,85 +211,119 @@ def reduce_metrics_dict(metrics: dict[str, float], device: torch.device, world_s
     return {k: float(v) for k, v in zip(keys, vals.tolist())}
 
 
-@torch.no_grad()
-def run_probe_visualization(
-    raw_model: HNetPlanner,
-    probe_ids: torch.Tensor,
-    device: torch.device,
-    amp_dtype: torch.dtype,
+def run_planning_eval(
+    raw_model: HNetWorldModel,
+    eval_batch: EvalPlanningBatch,
+    config: HNetWorldModelConfig,
     step: int,
     wandb_run,
     save_dir: Optional[Path] = None,
-    print_seqs: int = 2,
-    print_bytes: int = 0,
-) -> dict:
-    raw_model.eval()
-    probe_dev = probe_ids.to(device=device, non_blocking=True)
-
-    autocast_ctx = (
-        torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
-        if (device.type == "cuda" and amp_dtype != torch.float32)
-        else contextlib.nullcontext()
-    )
-    with autocast_ctx:
-        out = raw_model(probe_dev)
-
-    stage1_html, stage2_html, probe_stats = render_tokenization_html(
-        input_ids=probe_ids,
-        stage1_boundary_mask=out.stage1.boundary_mask,
-        stage1_cu_seqlens=out.stage1.cu_seqlens,
-        stage2_boundary_mask=out.stage2.boundary_mask,
-        stage2_cu_seqlens=out.stage2.cu_seqlens,
-        stage1_token_mse=out.stage1.token_mse,
-        step=step,
+) -> dict[str, float]:
+    """
+    Runs:
+      1. Teacher-forced 1-step next-state prediction & nearest-neighbor accuracy
+      2. Autoregressive rollout + gradient-based latent action optimization toward the goal
+      3. Same-font nearest-neighbor decoding of intermediate & goal states
+      4. WandB logging (metrics, HTML table, WandB Table, rendered char-tile preview)
+    """
+    one_step_metrics = raw_model.evaluate_one_step(
+        full_images=eval_batch.full_images,
+        full_char_ids=eval_batch.full_char_ids,
+        codebook_images=eval_batch.codebook_images,
     )
 
-    if print_seqs >= 0:
-        ansi_text = render_tokenization_ansi(
-            input_ids=probe_ids,
-            stage1_boundary_mask=out.stage1.boundary_mask,
-            stage1_cu_seqlens=out.stage1.cu_seqlens,
-            stage2_boundary_mask=out.stage2.boundary_mask,
-            stage2_cu_seqlens=out.stage2.cu_seqlens,
-            step=step,
-            num_seqs=print_seqs,
-            max_bytes=print_bytes,
-        )
-        print(ansi_text, flush=True)
+    plan_res = raw_model.plan_to_goal(
+        prompt_images=eval_batch.prompt_images,
+        goal_images=eval_batch.goal_images,
+        codebook_images=eval_batch.codebook_images,
+        inter_len=config.inter_len,
+        inter_images=eval_batch.inter_images,
+        plan_steps=config.plan_steps,
+        plan_lr=config.plan_lr,
+        plan_prior_weight=config.plan_prior_weight,
+    )
 
+    plan_metrics = compute_planning_metrics(eval_batch, plan_res)
+    all_metrics = {**one_step_metrics, **plan_metrics}
+
+    print(
+        render_planning_terminal(eval_batch, plan_res, all_metrics, step=step, max_show=4),
+        flush=True,
+    )
+    print(
+        f"[1-Step Eval @ step {step}] "
+        f"MSE(act)={one_step_metrics['eval/one_step_mse_with_action']:.4f} | "
+        f"MSE(zero)={one_step_metrics['eval/one_step_mse_zero_action']:.4f} | "
+        f"NN_Acc(act)={one_step_metrics['eval/one_step_nn_acc_with_action'] * 100:.1f}% | "
+        f"NN_Acc(zero)={one_step_metrics['eval/one_step_nn_acc_zero_action'] * 100:.1f}% | "
+        f"Enc_Codebook_Acc={one_step_metrics['eval/encoder_codebook_acc'] * 100:.1f}%",
+        flush=True,
+    )
+
+    html_report = render_planning_html(eval_batch, plan_res, all_metrics, step=step)
     if save_dir is not None:
-        viz_dir = save_dir / "viz"
-        viz_dir.mkdir(parents=True, exist_ok=True)
-        (viz_dir / f"stage1_step_{step:07d}.html").write_text(stage1_html, encoding="utf-8")
-        (viz_dir / f"stage2_step_{step:07d}.html").write_text(stage2_html, encoding="utf-8")
+        eval_dir = save_dir / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        (eval_dir / f"plan_step_{step:07d}.html").write_text(html_report, encoding="utf-8")
 
     if wandb_run is not None:
         import wandb
 
-        wandb_run.log(
-            {
-                "viz/stage1_tokenization": wandb.Html(stage1_html, inject=False),
-                "viz/stage2_tokenization": wandb.Html(stage2_html, inject=False),
-                **probe_stats,
-                "probe/stage1_mse": float(out.stage1.mse_loss.item()),
-                "probe/stage1_sigreg": float(out.stage1.sigreg_loss.item()),
-                "probe/stage2_mse": float(out.stage2.mse_loss.item()),
-                "probe/stage2_sigreg": float(out.stage2.sigreg_loss.item()),
-            },
-            step=step,
+        table = wandb.Table(
+            columns=[
+                "sample",
+                "font",
+                "prompt",
+                "true_inter",
+                "plan_inter_init",
+                "plan_inter_opt",
+                "true_goal",
+                "plan_goal_init",
+                "plan_goal_opt",
+                "goal_mse_init",
+                "goal_mse_final",
+            ]
         )
+        for i in range(len(eval_batch.prompt_texts)):
+            table.add_data(
+                i,
+                eval_batch.styles[i].font_name,
+                eval_batch.prompt_texts[i],
+                eval_batch.inter_texts[i],
+                plan_res.decoded_inter_init[i],
+                plan_res.decoded_inter_final[i],
+                eval_batch.goal_texts[i],
+                plan_res.decoded_goal_init[i],
+                plan_res.decoded_goal_final[i],
+                plan_res.goal_mse_per_sample_init[i],
+                plan_res.goal_mse_per_sample_final[i],
+            )
 
-    raw_model.train()
-    return probe_stats
+        payload = {
+            **all_metrics,
+            "eval/planning_report": wandb.Html(html_report, inject=False),
+            "eval/planning_table": table,
+        }
+        if step == 0:
+            strip_img = make_char_sequence_strip_image(eval_batch.full_images, max_rows=4, max_cols=24)
+            payload["eval/sample_char_images"] = wandb.Image(
+                strip_img, caption="Eval rendered character sequences (multi-font + visual augmentations)"
+            )
+        wandb_run.log(payload, step=step)
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return all_metrics
 
 
 def save_checkpoint(
     path: Path,
-    raw_model: HNetPlanner,
+    raw_model: HNetWorldModel,
     optimizer: torch.optim.Optimizer,
     scaler: Optional[torch.amp.GradScaler],
     step: int,
-    config: HNetPlannerConfig,
+    config: HNetWorldModelConfig,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -295,28 +345,40 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed + rank)
 
-    # Load & optionally override config
-    config = HNetPlannerConfig.from_json(args.config)
-    if args.d_stage1 is not None:
-        config.d_model[0] = args.d_stage1
-    if args.d_stage2 is not None:
-        config.d_model[1] = args.d_stage2
-    if args.n_layers_stage1 is not None:
-        config.n_layers[0] = args.n_layers_stage1
-    if args.n_layers_stage2 is not None:
-        config.n_layers[1] = args.n_layers_stage2
-    if args.sigreg_weight_stage1 is not None:
-        config.sigreg_weight_stage1 = args.sigreg_weight_stage1
-    if args.sigreg_weight_stage2 is not None:
-        config.sigreg_weight_stage2 = args.sigreg_weight_stage2
+    # Load & apply CLI overrides to config
+    config = HNetWorldModelConfig.from_json(args.config)
+    if args.img_size is not None:
+        config.img_size = args.img_size
+    if args.d_enc is not None:
+        config.d_enc = args.d_enc
+    if args.d_action is not None:
+        config.d_action = args.d_action
+    if args.sigreg_weight is not None:
+        config.sigreg_weight = args.sigreg_weight
     if args.sigreg_slices is not None:
         config.sigreg_slices = args.sigreg_slices
-    if args.stage2_loss_weight is not None:
-        config.stage2_loss_weight = args.stage2_loss_weight
-    if args.detach_between_stages:
-        config.detach_between_stages = True
+    if args.kl_weight is not None:
+        config.kl_weight = args.kl_weight
+    if args.kl_warmup_steps is not None:
+        config.kl_warmup_steps = args.kl_warmup_steps
+    if args.kl_free_bits is not None:
+        config.kl_free_bits = args.kl_free_bits
+    if args.ratio_loss_weight is not None:
+        config.ratio_loss_weight = args.ratio_loss_weight
     if args.detach_targets:
         config.detach_targets = True
+    if args.prompt_len is not None:
+        config.prompt_len = args.prompt_len
+    if args.inter_len is not None:
+        config.inter_len = args.inter_len
+    if args.goal_len is not None:
+        config.goal_len = args.goal_len
+    if args.plan_steps is not None:
+        config.plan_steps = args.plan_steps
+    if args.plan_lr is not None:
+        config.plan_lr = args.plan_lr
+    if args.plan_prior_weight is not None:
+        config.plan_prior_weight = args.plan_prior_weight
     if args.mamba_backend == "mamba_ssm":
         config.ssm_cfg.use_mamba_ssm = True
     elif args.mamba_backend == "pytorch":
@@ -325,16 +387,21 @@ def main() -> None:
 
     amp_dtype, use_scaler = resolve_precision(args.precision, device)
 
+    # Discover available fonts (rank 0 reports summary)
+    font_lib = FontLibrary(extra_font_dirs=args.fonts_dir)
+
     # Build model
-    raw_model = HNetPlanner(config=config).to(device)
+    raw_model = HNetWorldModel(config=config).to(device)
     n_params = sum(p.numel() for p in raw_model.parameters())
     if is_main:
         print(
-            f"[H-Net Planner] Params: {n_params / 1e6:.2f}M | "
-            f"d_model={config.d_model} | n_layers={config.n_layers} | "
+            f"[H-Net World Model] Params: {n_params / 1e6:.2f}M | "
+            f"img={config.img_size}x{config.img_size} | d_enc={config.d_enc} | d_action={config.d_action} | "
+            f"arch={config.arch_layout} | d_model={config.d_model} | "
             f"backend={raw_model.mamba_backend()} | world_size={world_size} | "
             f"device={device} | amp={amp_dtype}"
         )
+        print(f"[FontLibrary] {font_lib.summary(max_show=15)}")
 
     model: torch.nn.Module = raw_model
     if world_size > 1:
@@ -353,18 +420,27 @@ def main() -> None:
             scaler.load_state_dict(ckpt["scaler"])
         start_step = int(ckpt.get("step", 0))
         if is_main:
-            print(f"[H-Net Planner] Resumed from {args.resume} at step {start_step}")
+            print(f"[H-Net World Model] Resumed from {args.resume} at step {start_step}")
 
-    # Collect held-out corpus probe sequences on rank 0 for WandB tokenization visualization
-    probe_ids: Optional[torch.Tensor] = None
-    if is_main and args.viz_interval > 0:
-        print(f"[H-Net Planner] Collecting {args.viz_num_seqs} probe sequences (len={args.seq_len})...")
-        probe_ids = collect_probe_sequences(
-            num_seqs=args.viz_num_seqs,
-            seq_len=args.seq_len,
+    # Collect held-out planning evaluation batch on rank 0
+    eval_batch: Optional[EvalPlanningBatch] = None
+    if is_main and args.eval_interval > 0:
+        print(
+            f"[H-Net World Model] Collecting {args.eval_num_seqs} held-out planning eval sequences "
+            f"(prompt={config.prompt_len}, inter={config.inter_len}, goal={config.goal_len})..."
+        )
+        eval_batch = collect_eval_planning_batch(
+            num_seqs=args.eval_num_seqs,
+            prompt_len=config.prompt_len,
+            inter_len=config.inter_len,
+            goal_len=config.goal_len,
+            img_size=config.img_size,
             dataset_name=args.dataset_name,
             dataset_config=args.dataset_config,
             synthetic=args.synthetic_data,
+            seed=args.seed + 999,
+            extra_font_dirs=args.fonts_dir,
+            font_library=font_lib,
         )
 
     if world_size > 1:
@@ -372,21 +448,25 @@ def main() -> None:
 
     # Streaming training dataset
     if args.synthetic_data:
-        dataset = SyntheticByteDataset(
+        dataset = SyntheticCharImageDataset(
             seq_len=args.seq_len,
+            img_size=config.img_size,
             rank=rank,
             world_size=world_size,
             seed=args.seed,
+            extra_font_dirs=args.fonts_dir,
         )
     else:
-        dataset = FineWebEduByteDataset(
+        dataset = FineWebEduCharImageDataset(
             seq_len=args.seq_len,
+            img_size=config.img_size,
             dataset_name=args.dataset_name,
             dataset_config=args.dataset_config,
             rank=rank,
             world_size=world_size,
-            skip_docs=max(64, args.viz_num_seqs * 4),
+            skip_docs=max(64, args.eval_num_seqs * 6),
             seed=args.seed,
+            extra_font_dirs=args.fonts_dir,
         )
 
     loader = DataLoader(
@@ -421,65 +501,73 @@ def main() -> None:
                 "precision": str(amp_dtype),
                 "mamba_backend": raw_model.mamba_backend(),
                 "num_params": n_params,
+                "num_fonts": len(font_lib),
+                "font_names": font_lib.font_names[:30],
             },
         )
 
     save_dir = Path(args.save_dir) if args.save_dir else None
     model.train()
 
-    # Initial visualization at step 0 (if starting fresh)
-    if start_step == 0 and args.viz_interval > 0:
-        if is_main and probe_ids is not None:
-            run_probe_visualization(
+    # Initial step-0 planning evaluation (fresh runs)
+    if start_step == 0 and args.eval_interval > 0:
+        if is_main and eval_batch is not None:
+            run_planning_eval(
                 raw_model=raw_model,
-                probe_ids=probe_ids,
-                device=device,
-                amp_dtype=amp_dtype,
+                eval_batch=eval_batch,
+                config=config,
                 step=0,
                 wandb_run=wandb_run,
                 save_dir=save_dir,
-                print_seqs=args.viz_print_seqs,
-                print_bytes=args.viz_print_bytes,
             )
         if world_size > 1:
             dist.barrier()
 
     t0 = time.perf_counter()
-    bytes_since_log = 0
+    chars_since_log = 0
+    wandb_window_scalars: dict[str, float] = {}
+    wandb_window_count = 0
 
     try:
         for step in range(start_step + 1, args.max_steps + 1):
             lr = get_cosine_lr(step - 1, args.max_steps, args.warmup_steps, args.lr, args.min_lr)
+            eff_kl_w = get_kl_weight(step - 1, config.kl_weight, config.kl_warmup_steps)
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
 
             optimizer.zero_grad(set_to_none=True)
 
-            # Accumulate logging scalars over microsteps
-            accum_scalars = {
+            n_chunk = config.num_chunking_stages()
+            accum_scalars: dict[str, float] = {
                 "loss/total": 0.0,
-                "loss/stage1_mse": 0.0,
-                "loss/stage1_sigreg": 0.0,
-                "loss/stage1_total": 0.0,
-                "loss/stage2_mse": 0.0,
-                "loss/stage2_sigreg": 0.0,
-                "loss/stage2_total": 0.0,
-                "tokenizer/stage1_boundary_rate": 0.0,
-                "tokenizer/stage2_boundary_rate": 0.0,
-                "tokenizer/stage1_compression_ratio": 0.0,
-                "tokenizer/stage2_compression_ratio": 0.0,
-                "tokenizer/stage2_total_compression_ratio": 0.0,
-                "stats/stage1_z_std": 0.0,
-                "stats/stage1_z_norm": 0.0,
-                "stats/stage1_cos_sim_adj": 0.0,
-                "stats/stage2_z_std": 0.0,
-                "stats/stage2_z_norm": 0.0,
-                "stats/stage2_cos_sim_adj": 0.0,
+                "loss/mse": 0.0,
+                "loss/sigreg": 0.0,
+                "loss/sigreg_weighted": 0.0,
+                "loss/kl": 0.0,
+                "loss/kl_nats_raw": 0.0,
+                "loss/kl_per_dim": 0.0,
+                "loss/kl_weighted": 0.0,
+                "loss/ratio": 0.0,
+                "loss/ratio_weighted": 0.0,
+                "stats/z_std": 0.0,
+                "stats/z_norm": 0.0,
+                "stats/cos_sim_adj": 0.0,
+                "stats/action_mu_norm": 0.0,
+                "stats/action_std": 0.0,
             }
+            for s_idx in range(n_chunk):
+                accum_scalars[f"hnet/stage{s_idx + 1}_boundary_rate"] = 0.0
+                accum_scalars[f"hnet/stage{s_idx + 1}_compression_ratio"] = 0.0
 
             for micro in range(args.grad_accum_steps):
-                input_ids = next(data_iter).to(device=device, non_blocking=True)
-                bytes_since_log += input_ids.numel() * world_size
+                images_u8, _char_ids = next(data_iter)
+                images = images_u8.to(device=device, non_blocking=True)
+                # Normalize uint8 -> [-1, 1] float on GPU + optional light pixel noise augmentation
+                images = images.float().div_(127.5).sub_(1.0)
+                if args.pixel_noise_std > 0.0:
+                    images = (images + torch.randn_like(images) * args.pixel_noise_std).clamp_(-1.0, 1.0)
+
+                chars_since_log += int(images.shape[0] * images.shape[1] * world_size)
 
                 sync_ctx = (
                     model.no_sync()
@@ -494,7 +582,7 @@ def main() -> None:
 
                 with sync_ctx:
                     with autocast_ctx:
-                        out = model(input_ids)
+                        out = model(images, kl_weight_override=eff_kl_w)
                         loss = out.total_loss / float(args.grad_accum_steps)
 
                     if scaler is not None and scaler.is_enabled():
@@ -503,29 +591,33 @@ def main() -> None:
                         loss.backward()
 
                 inv_accum = 1.0 / float(args.grad_accum_steps)
-                s1_rate = max(float(out.stage1.boundary_rate.item()), 1e-6)
-                s2_rate = max(float(out.stage2.boundary_rate.item()), 1e-6)
-                s1_comp = 1.0 / s1_rate
-                s2_comp = 1.0 / s2_rate
+                mse_v = float(out.mse_loss.item())
+                sig_v = float(out.sigreg_loss.item())
+                kl_v = float(out.kl_loss.item())
+                kl_raw_v = float(out.kl_nats_raw.item())
+                kl_pd_v = float(out.kl_per_dim.item())
+                rat_v = float(out.ratio_loss.item())
 
                 accum_scalars["loss/total"] += float(out.total_loss.item()) * inv_accum
-                accum_scalars["loss/stage1_mse"] += float(out.stage1.mse_loss.item()) * inv_accum
-                accum_scalars["loss/stage1_sigreg"] += float(out.stage1.sigreg_loss.item()) * inv_accum
-                accum_scalars["loss/stage1_total"] += float(out.stage1.total_loss.item()) * inv_accum
-                accum_scalars["loss/stage2_mse"] += float(out.stage2.mse_loss.item()) * inv_accum
-                accum_scalars["loss/stage2_sigreg"] += float(out.stage2.sigreg_loss.item()) * inv_accum
-                accum_scalars["loss/stage2_total"] += float(out.stage2.total_loss.item()) * inv_accum
-                accum_scalars["tokenizer/stage1_boundary_rate"] += s1_rate * inv_accum
-                accum_scalars["tokenizer/stage2_boundary_rate"] += s2_rate * inv_accum
-                accum_scalars["tokenizer/stage1_compression_ratio"] += s1_comp * inv_accum
-                accum_scalars["tokenizer/stage2_compression_ratio"] += s2_comp * inv_accum
-                accum_scalars["tokenizer/stage2_total_compression_ratio"] += (s1_comp * s2_comp) * inv_accum
-                accum_scalars["stats/stage1_z_std"] += float(out.stage1.z_std.item()) * inv_accum
-                accum_scalars["stats/stage1_z_norm"] += float(out.stage1.z_norm.item()) * inv_accum
-                accum_scalars["stats/stage1_cos_sim_adj"] += float(out.stage1.cos_sim_adj.item()) * inv_accum
-                accum_scalars["stats/stage2_z_std"] += float(out.stage2.z_std.item()) * inv_accum
-                accum_scalars["stats/stage2_z_norm"] += float(out.stage2.z_norm.item()) * inv_accum
-                accum_scalars["stats/stage2_cos_sim_adj"] += float(out.stage2.cos_sim_adj.item()) * inv_accum
+                accum_scalars["loss/mse"] += mse_v * inv_accum
+                accum_scalars["loss/sigreg"] += sig_v * inv_accum
+                accum_scalars["loss/sigreg_weighted"] += (config.sigreg_weight * sig_v) * inv_accum
+                accum_scalars["loss/kl"] += kl_v * inv_accum
+                accum_scalars["loss/kl_nats_raw"] += kl_raw_v * inv_accum
+                accum_scalars["loss/kl_per_dim"] += kl_pd_v * inv_accum
+                accum_scalars["loss/kl_weighted"] += (eff_kl_w * kl_v) * inv_accum
+                accum_scalars["loss/ratio"] += rat_v * inv_accum
+                accum_scalars["loss/ratio_weighted"] += (config.ratio_loss_weight * rat_v) * inv_accum
+                accum_scalars["stats/z_std"] += float(out.z_std.item()) * inv_accum
+                accum_scalars["stats/z_norm"] += float(out.z_norm.item()) * inv_accum
+                accum_scalars["stats/cos_sim_adj"] += float(out.cos_sim_adj.item()) * inv_accum
+                accum_scalars["stats/action_mu_norm"] += float(out.action_mu_norm.item()) * inv_accum
+                accum_scalars["stats/action_std"] += float(out.action_std_mean.item()) * inv_accum
+
+                for s_idx, br in enumerate(out.boundary_rates):
+                    rate = max(float(br.item()), 1e-6)
+                    accum_scalars[f"hnet/stage{s_idx + 1}_boundary_rate"] += rate * inv_accum
+                    accum_scalars[f"hnet/stage{s_idx + 1}_compression_ratio"] += (1.0 / rate) * inv_accum
 
             if scaler is not None and scaler.is_enabled():
                 scaler.unscale_(optimizer)
@@ -537,50 +629,63 @@ def main() -> None:
             else:
                 optimizer.step()
 
-            # Logging
+            # Track rolling average for WandB logging interval
+            for k, v in accum_scalars.items():
+                wandb_window_scalars[k] = wandb_window_scalars.get(k, 0.0) + v
+            wandb_window_count += 1
+
+            # Stdout progress logging
             if step % args.log_interval == 0 or step == 1 or step == args.max_steps:
                 reduced = reduce_metrics_dict(accum_scalars, device=device, world_size=world_size)
                 dt = max(time.perf_counter() - t0, 1e-6)
-                bytes_per_sec = bytes_since_log / dt
+                chars_per_sec = chars_since_log / dt
                 t0 = time.perf_counter()
-                bytes_since_log = 0
-
-                reduced["train/lr"] = lr
-                reduced["train/grad_norm"] = grad_norm
-                reduced["train/bytes_per_sec"] = bytes_per_sec
+                chars_since_log = 0
 
                 if is_main:
+                    comp_str = ", ".join(
+                        f"s{i + 1}={reduced[f'hnet/stage{i + 1}_compression_ratio']:.2f}x"
+                        for i in range(n_chunk)
+                    )
                     print(
                         f"step {step:6d}/{args.max_steps} | "
-                        f"loss {reduced['loss/total']:.4f} | "
-                        f"s1(mse={reduced['loss/stage1_mse']:.4f}, sig={reduced['loss/stage1_sigreg']:.4f}, "
-                        f"comp={reduced['tokenizer/stage1_compression_ratio']:.2f}x, "
-                        f"z_std={reduced['stats/stage1_z_std']:.2f}, cos={reduced['stats/stage1_cos_sim_adj']:.2f}) | "
-                        f"s2(mse={reduced['loss/stage2_mse']:.4f}, sig={reduced['loss/stage2_sigreg']:.4f}, "
-                        f"comp={reduced['tokenizer/stage2_total_compression_ratio']:.2f}x, "
-                        f"z_std={reduced['stats/stage2_z_std']:.2f}, cos={reduced['stats/stage2_cos_sim_adj']:.2f}) | "
-                        f"lr={lr:.2e} | {bytes_per_sec / 1e3:.1f} kB/s"
+                        f"tot={reduced['loss/total']:.4f} | "
+                        f"mse={reduced['loss/mse']:.4f} | "
+                        f"sig={reduced['loss/sigreg']:.4f} | "
+                        f"kl={reduced['loss/kl_nats_raw']:.2f}n (w={eff_kl_w:.4f}) | "
+                        f"rat={reduced['loss/ratio']:.4f} ({comp_str}) | "
+                        f"z_std={reduced['stats/z_std']:.2f} | "
+                        f"a_std={reduced['stats/action_std']:.2f} | "
+                        f"lr={lr:.2e} | {chars_per_sec:.0f} ch/s",
+                        flush=True,
                     )
-                    if wandb_run is not None:
-                        wandb_run.log(reduced, step=step)
 
-            # Tokenization visualization every 500 steps
-            if args.viz_interval > 0 and step % args.viz_interval == 0:
-                if is_main and probe_ids is not None:
-                    probe_stats = run_probe_visualization(
+            # WandB scalar logging (every --wandb-log-interval steps, default 500, plus step 1 & final)
+            should_log_wandb = (
+                args.wandb_log_interval > 0
+                and (step % args.wandb_log_interval == 0 or step == 1 or step == args.max_steps)
+            )
+            if should_log_wandb:
+                avg_window = {k: v / float(max(1, wandb_window_count)) for k, v in wandb_window_scalars.items()}
+                reduced_wb = reduce_metrics_dict(avg_window, device=device, world_size=world_size)
+                reduced_wb["train/lr"] = lr
+                reduced_wb["train/kl_weight"] = eff_kl_w
+                reduced_wb["train/grad_norm"] = grad_norm
+                wandb_window_scalars.clear()
+                wandb_window_count = 0
+                if is_main and wandb_run is not None:
+                    wandb_run.log(reduced_wb, step=step)
+
+            # Planning evaluation every 500 steps
+            if args.eval_interval > 0 and step % args.eval_interval == 0:
+                if is_main and eval_batch is not None:
+                    run_planning_eval(
                         raw_model=raw_model,
-                        probe_ids=probe_ids,
-                        device=device,
-                        amp_dtype=amp_dtype,
+                        eval_batch=eval_batch,
+                        config=config,
                         step=step,
                         wandb_run=wandb_run,
                         save_dir=save_dir,
-                        print_seqs=args.viz_print_seqs,
-                        print_bytes=args.viz_print_bytes,
-                    )
-                    print(
-                        f"[Viz @ step {step}] Stage 1: {probe_stats['probe/stage1_bytes_per_section']:.2f} B/sec | "
-                        f"Stage 2: {probe_stats['probe/stage2_bytes_per_section']:.2f} B/sec"
                     )
                 if world_size > 1:
                     dist.barrier()
@@ -590,9 +695,9 @@ def main() -> None:
                 step % args.save_interval == 0 or step == args.max_steps
             ):
                 if is_main:
-                    ckpt_path = save_dir / f"hnet_planner_step_{step:07d}.pt"
+                    ckpt_path = save_dir / f"hnet_world_model_step_{step:07d}.pt"
                     save_checkpoint(ckpt_path, raw_model, optimizer, scaler, step, config)
-                    print(f"[Checkpoint] Saved to {ckpt_path}")
+                    print(f"[Checkpoint] Saved to {ckpt_path}", flush=True)
                 if world_size > 1:
                     dist.barrier()
     finally:

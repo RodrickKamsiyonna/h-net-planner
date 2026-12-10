@@ -4,7 +4,10 @@ from typing import Optional, Tuple, Union
 
 import torch
 from einops import rearrange, repeat
-from flash_attn.ops.triton.rotary import apply_rotary
+try:
+    from flash_attn.ops.triton.rotary import apply_rotary
+except Exception:
+    apply_rotary = None
 
 
 def rotate_half(x, interleaved=False):
@@ -516,21 +519,42 @@ class RotaryEmbedding(torch.nn.Module):
             should pass in max_seqlen, which will update the cos / sin cache up to that length.
         Apply rotary embedding *inplace* to qkv and / or kv.
         """
+        use_triton = apply_rotary is not None and qkv.is_cuda
+
         if cu_seqlens is not None:
             assert max_seqlen is not None
             assert self.scale is None
 
             self._update_cos_sin_cache(max_seqlen, device=qkv.device, dtype=qkv.dtype)
-            return apply_pad_packed_rotary_emb_qkv_(
-                qkv,
-                self._cos_cached,
-                self._sin_cached,
-                cu_seqlens,
-                max_seqlen,
-                interleaved=self.interleaved,
-                seqlen_offsets=0,
-                num_heads_q=num_heads_q,
+            if use_triton:
+                return apply_pad_packed_rotary_emb_qkv_(
+                    qkv,
+                    self._cos_cached,
+                    self._sin_cached,
+                    cu_seqlens,
+                    max_seqlen,
+                    interleaved=self.interleaved,
+                    seqlen_offsets=0,
+                    num_heads_q=num_heads_q,
+                )
+            # Pure-PyTorch vectorized packed RoPE (T4/CPU & autograd safe)
+            cu = cu_seqlens.long()
+            T = qkv.shape[0]
+            lens = cu[1:] - cu[:-1]
+            seq_ids = torch.repeat_interleave(
+                torch.arange(lens.shape[0], device=qkv.device, dtype=torch.long),
+                lens,
             )
+            pos = torch.arange(T, device=qkv.device, dtype=torch.long) - cu[:-1][seq_ids]
+            cos_pos = self._cos_cached[pos]  # (T, rot_dim // 2)
+            sin_pos = self._sin_cached[pos]  # (T, rot_dim // 2)
+            q_rot = apply_rotary_emb_torch(
+                qkv[:, 0], cos_pos, sin_pos, interleaved=self.interleaved
+            )
+            k_rot = apply_rotary_emb_torch(
+                qkv[:, 1], cos_pos, sin_pos, interleaved=self.interleaved
+            )
+            return torch.stack((q_rot, k_rot, qkv[:, 2]), dim=1)
 
         seqlen = qkv.shape[1]
         if max_seqlen is not None:
@@ -539,6 +563,46 @@ class RotaryEmbedding(torch.nn.Module):
             self._update_cos_sin_cache(
                 seqlen + seqlen_offset, device=qkv.device, dtype=qkv.dtype
             )
+        if not use_triton:
+            if isinstance(seqlen_offset, int):
+                cos = self._cos_cached[seqlen_offset : seqlen_offset + seqlen]
+                sin = self._sin_cached[seqlen_offset : seqlen_offset + seqlen]
+                cos_k = (
+                    self._cos_k_cached[seqlen_offset : seqlen_offset + seqlen]
+                    if self.scale is not None
+                    else cos
+                )
+                sin_k = (
+                    self._sin_k_cached[seqlen_offset : seqlen_offset + seqlen]
+                    if self.scale is not None
+                    else sin
+                )
+            else:
+                pos = seqlen_offset.long()[:, None] + torch.arange(
+                    seqlen, device=qkv.device, dtype=torch.long
+                )[None, :]
+                cos = self._cos_cached[pos]
+                sin = self._sin_cached[pos]
+                cos_k = self._cos_k_cached[pos] if self.scale is not None else cos
+                sin_k = self._sin_k_cached[pos] if self.scale is not None else sin
+
+            if kv is None:
+                q_rot = apply_rotary_emb_torch(
+                    qkv[:, :, 0], cos, sin, interleaved=self.interleaved
+                )
+                k_rot = apply_rotary_emb_torch(
+                    qkv[:, :, 1], cos_k, sin_k, interleaved=self.interleaved
+                )
+                return torch.stack((q_rot, k_rot, qkv[:, :, 2]), dim=2)
+            else:
+                q_rot = apply_rotary_emb_torch(
+                    qkv, cos, sin, interleaved=self.interleaved
+                )
+                k_rot = apply_rotary_emb_torch(
+                    kv[:, :, 0], cos_k, sin_k, interleaved=self.interleaved
+                )
+                return q_rot, torch.stack((k_rot, kv[:, :, 1]), dim=2)
+
         if kv is None:
             if self.scale is None:
                 return apply_rotary_emb_qkv_(

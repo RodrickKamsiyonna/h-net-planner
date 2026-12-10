@@ -1,7 +1,7 @@
 [project]
 name = "hnet"
 version = "0.1.0"
-description = "H-Net Planner: Hierarchical Delta-H Predictive Tokenizer with SIGReg"
+description = "H-Net Visual World Model Planner with Latent Actions and SIGReg"
 authors = [
     { name = "Sukjun Hwang", email = "sukjunh@cs.cmu.edu" },
     { name = "Brandon Wang", email = "brandon.wang@cartesia.ai"},
@@ -17,6 +17,7 @@ dependencies = [
     "regex",
     "omegaconf",
     "numpy",
+    "pillow",
     "datasets",
     "wandb",
 ]

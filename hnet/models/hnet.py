@@ -97,7 +97,10 @@ class HNet(nn.Module):
         if not self.is_innermost:
             self.routing_module = RoutingModule(self.d_model, **factory_kwargs)
             self.chunk_layer = ChunkLayer()
-            self.dechunk_layer = DeChunkLayer(self.d_model)
+            use_mamba_ssm = getattr(config.ssm_cfg, "use_mamba_ssm", None)
+            self.dechunk_layer = DeChunkLayer(
+                self.d_model, use_mamba_ssm=use_mamba_ssm
+            )
 
             # do the residual in fp32
             self.residual_proj = nn.Linear(

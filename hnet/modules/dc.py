@@ -11,6 +11,7 @@ try:
 except Exception:
     mamba_chunk_scan_combined = None
 
+from hnet.modules.mamba2_fallback import ssd_chunked_scan
 from hnet.modules.utils import get_seq_idx
 
 
@@ -218,17 +219,26 @@ class DeChunkLayer(nn.Module):
     def __init__(
         self,
         d_model,
-        dtype=torch.bfloat16,
+        dtype=None,
         block_size=256,
         headdim=32,
+        use_mamba_ssm=None,
     ):
         super().__init__()
         self.d_model = d_model
 
-        # Just for Mamba2 kernel.
+        # Just for Mamba2 kernel (T4-safe: avoid bf16 on pre-Ampere GPUs).
+        if dtype is None:
+            if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+                dtype = torch.bfloat16
+            elif torch.cuda.is_available():
+                dtype = torch.float16
+            else:
+                dtype = torch.float32
         self.dtype = dtype
         self.block_size = block_size
         self.headdim = headdim
+        self.use_mamba_ssm = use_mamba_ssm
         assert d_model % self.headdim == 0
         self.nheads = d_model // self.headdim
 
@@ -276,24 +286,46 @@ class DeChunkLayer(nn.Module):
             )  # (B, M)
 
         original_dtype = hidden_states.dtype
-        # Reuse Mamba2 kernel for EMA Deaggregator.
-        dt = torch.log(1 / (1 - p)).to(self.dtype)
-        x = (hidden_states / dt[..., None]).to(self.dtype)
+        use_cuda_kernel = (
+            mamba_chunk_scan_combined is not None
+            and hidden_states.is_cuda
+            and self.use_mamba_ssm is not False
+        )
+
+        # Reuse Mamba2 EMA scan for deaggregation (with exact Pure-PyTorch SSD fallback).
+        dt_fp32 = torch.log(1.0 / (1.0 - p))
+        h_3d = hidden_states.unsqueeze(0) if hidden_states.dim() == 2 else hidden_states
         A = -torch.ones(
             (self.nheads,), device=hidden_states.device, dtype=torch.float32
         )
-        b = p.to(self.dtype)
-        c = torch.ones_like(b)
 
-        out = mamba_chunk_scan_combined(
-            rearrange(x, "b l (h p) -> b l h p", p=self.headdim),
-            repeat(dt, "b l -> b l h", h=self.nheads),
-            A,
-            rearrange(b, "b l -> b l 1 1"),
-            rearrange(c, "b l -> b l 1 1"),
-            chunk_size=self.block_size,
-            seq_idx=seq_idx,
-        )
+        if use_cuda_kernel:
+            dt = dt_fp32.to(self.dtype)
+            x = (h_3d.float() / dt_fp32[..., None]).to(self.dtype)
+            b = p.to(self.dtype)
+            c = torch.ones_like(b)
+            out = mamba_chunk_scan_combined(
+                rearrange(x, "b l (h p) -> b l h p", p=self.headdim),
+                repeat(dt, "b l -> b l h", h=self.nheads),
+                A,
+                rearrange(b, "b l -> b l 1 1"),
+                rearrange(c, "b l -> b l 1 1"),
+                chunk_size=self.block_size,
+                seq_idx=seq_idx,
+            )
+        else:
+            x = h_3d.float() / dt_fp32[..., None]
+            b = p
+            c = torch.ones_like(b)
+            out = ssd_chunked_scan(
+                rearrange(x, "b l (h p) -> b l h p", p=self.headdim),
+                repeat(dt_fp32, "b l -> b l h", h=self.nheads),
+                A,
+                rearrange(b, "b l -> b l 1 1"),
+                rearrange(c, "b l -> b l 1 1"),
+                chunk_size=self.block_size,
+                seq_idx=seq_idx,
+            )
         out = rearrange(out, "b l h p -> b l (h p)")
 
         if cu_seqlens is not None:
@@ -320,7 +352,6 @@ class DeChunkLayer(nn.Module):
         # boundary_mask is (B,) and boundary_prob is (B, 2)
 
         B = boundary_mask.shape[0]
-        # B_selected = hidden_states.shape[0]
         D = hidden_states.shape[-1]
 
         p = torch.zeros(B, device=hidden_states.device, dtype=hidden_states.dtype)
@@ -333,7 +364,8 @@ class DeChunkLayer(nn.Module):
         )
         current_hidden_states[boundary_mask] = hidden_states.squeeze(1)
 
-        result = p * current_hidden_states + (1 - p) * inference_params.last_value
+        p_col = p.unsqueeze(-1)
+        result = p_col * current_hidden_states + (1 - p_col) * inference_params.last_value
         inference_params.last_value.copy_(result)
 
         return result.unsqueeze(1)
