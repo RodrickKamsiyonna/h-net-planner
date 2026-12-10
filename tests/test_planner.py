@@ -256,7 +256,18 @@ def test_default_configs_instantiate():
         cfg = HNetWorldModelConfig.from_json(cfg_path)
         model = HNetWorldModel(cfg)
         n_params = sum(p.numel() for p in model.parameters())
-        print(f"[PASS] {cfg_name}: {n_params / 1e6:.2f}M params, backend={model.mamba_backend()}")
+        n_main = sum(p.numel() for p in model.backbone.parameters()) + sum(
+            p.numel() for p in model.predictor.parameters()
+        )
+        n_enc = sum(p.numel() for p in model.char_encoder.parameters()) + sum(
+            p.numel() for p in model.action_encoder.parameters()
+        )
+        assert 17.5e6 <= n_main <= 18.5e6, f"{cfg_name}: main model params {n_main/1e6:.2f}M not ~18M"
+        assert 19.5e6 <= n_params <= 20.5e6, f"{cfg_name}: total params {n_params/1e6:.2f}M not ~20M"
+        print(
+            f"[PASS] {cfg_name}: {n_params / 1e6:.2f}M total "
+            f"(main={n_main / 1e6:.2f}M, encoders={n_enc / 1e6:.2f}M), backend={model.mamba_backend()}"
+        )
 
 
 def test_train_script_smoke():

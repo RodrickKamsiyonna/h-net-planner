@@ -393,9 +393,16 @@ def main() -> None:
     # Build model
     raw_model = HNetWorldModel(config=config).to(device)
     n_params = sum(p.numel() for p in raw_model.parameters())
+    n_params_main = sum(p.numel() for p in raw_model.backbone.parameters()) + sum(
+        p.numel() for p in raw_model.predictor.parameters()
+    )
+    n_params_enc = sum(p.numel() for p in raw_model.char_encoder.parameters()) + sum(
+        p.numel() for p in raw_model.action_encoder.parameters()
+    )
     if is_main:
         print(
-            f"[H-Net World Model] Params: {n_params / 1e6:.2f}M | "
+            f"[H-Net World Model] Params: {n_params / 1e6:.2f}M total "
+            f"(main={n_params_main / 1e6:.2f}M, encoders={n_params_enc / 1e6:.2f}M) | "
             f"img={config.img_size}x{config.img_size} | d_enc={config.d_enc} | d_action={config.d_action} | "
             f"arch={config.arch_layout} | d_model={config.d_model} | "
             f"backend={raw_model.mamba_backend()} | world_size={world_size} | "
@@ -501,6 +508,8 @@ def main() -> None:
                 "precision": str(amp_dtype),
                 "mamba_backend": raw_model.mamba_backend(),
                 "num_params": n_params,
+                "num_params_main": n_params_main,
+                "num_params_encoders": n_params_enc,
                 "num_fonts": len(font_lib),
                 "font_names": font_lib.font_names[:30],
             },

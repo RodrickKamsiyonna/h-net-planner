@@ -9,7 +9,7 @@ from hnet.models.config_hnet import AttnConfig, HNetConfig, SSMConfig
 class WorldModelSSMConfig:
     d_conv: int = 4
     expand: int = 2
-    d_state: int = 128
+    d_state: int = 64
     headdim: int = 64
     chunk_size: int = 128
     use_mamba_ssm: Optional[bool] = None  # None = auto (mamba_ssm on CUDA if installed, else PureMamba2)
@@ -17,7 +17,7 @@ class WorldModelSSMConfig:
 
 @dataclass
 class WorldModelAttnConfig:
-    num_heads: List[int] = field(default_factory=lambda: [8, 12])
+    num_heads: List[int] = field(default_factory=lambda: [6, 8])
     rotary_emb_dim: List[int] = field(default_factory=lambda: [32, 32])
     window_size: List[int] = field(default_factory=lambda: [-1, -1])
 
@@ -42,24 +42,24 @@ class HNetWorldModelConfig:
     vocab_size: int = 95
     img_size: int = 32
     img_channels: int = 3
-    enc_channels: List[int] = field(default_factory=lambda: [64, 128, 256])
-    d_enc: int = 384
+    enc_channels: List[int] = field(default_factory=lambda: [32, 64, 128])
+    d_enc: int = 256
 
     # Latent action encoder
     d_action: int = 128
-    action_hidden_dim: int = 512
+    action_hidden_dim: int = 320
     action_logvar_min: float = -10.0
     action_logvar_max: float = 4.0
 
-    # H-Net hierarchical backbone (chunker/compressor + main network + dechunker)
-    arch_layout: List[Union[str, List]] = field(default_factory=lambda: ["m2", ["T6"], "m2"])
-    d_model: List[int] = field(default_factory=lambda: [512, 768])
-    d_intermediate: List[int] = field(default_factory=lambda: [0, 2048])
+    # H-Net hierarchical backbone (~18M main / ~20M total)
+    arch_layout: List[Union[str, List]] = field(default_factory=lambda: ["m2", ["T4"], "m2"])
+    d_model: List[int] = field(default_factory=lambda: [384, 512])
+    d_intermediate: List[int] = field(default_factory=lambda: [0, 1536])
     ssm_cfg: WorldModelSSMConfig = field(default_factory=WorldModelSSMConfig)
     attn_cfg: WorldModelAttnConfig = field(default_factory=WorldModelAttnConfig)
 
     # Next-state representation predictor
-    predictor_mult: int = 2
+    predictor_mult: int = 1
 
     # SIGReg (arXiv:2511.08544) settings applied on encoder representations z
     sigreg_slices: int = 256

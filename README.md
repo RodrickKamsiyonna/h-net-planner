@@ -17,7 +17,7 @@ Designed to run out-of-the-box on **Kaggle 2× T4 GPUs (DDP + fp16)** with no Am
    - Each character is rendered into a `32×32` RGB tile while preserving consistent typographic vertical baseline metrics (so `,` vs `'` and `-` vs `_` stay distinct).
 
 2. **Character Image Encoder (`CharImageEncoder`) + SIGReg**:
-   - A 3-stage residual CNN preserving a `4×4` spatial grid (no global average pooling, preserving spatial orientation for `b/d/p/q`) encodes each character image independently into $z_t \in \mathbb{R}^{384}$.
+   - A 3-stage residual CNN preserving a `4×4` spatial grid (no global average pooling, preserving spatial orientation for `b/d/p/q`) encodes each character image independently into $z_t \in \mathbb{R}^{256}$.
    - **SIGReg** ([arXiv:2511.08544](https://arxiv.org/abs/2511.08544)) is applied directly to all encoder representations $z$ to enforce $\mathcal{N}(0, I)$ and prevent collapse without stop-gradients or EMA encoders.
 
 3. **Variational Latent Action Encoder (`LatentActionEncoder`) + KL Divergence**:
@@ -26,8 +26,9 @@ Designed to run out-of-the-box on **Kaggle 2× T4 GPUs (DDP + fp16)** with no Am
    - Minimizes analytical $D_{\text{KL}}(q(a_t \mid z_t, z_{t+1}) \,\|\, \mathcal{N}(0, I_{128}))$.
 
 4. **Action Concatenation + H-Net Chunker / Compressor (`HNet`) + MSE Prediction**:
-   - Concatenates $[z_t; a_t] \in \mathbb{R}^{512}$ (`384 + 128`) before feeding into H-Net's hierarchical `encoder → routing_module & chunk_layer → main_network → dechunk_layer → decoder`.
-   - `NextStatePredictor` predicts the next character representation $\hat{z}_{t+1} \in \mathbb{R}^{384}$ trained with **MSE loss** (not cross-entropy), alongside H-Net's dynamic chunking load-balancing ratio loss.
+   - Concatenates $[z_t; a_t] \in \mathbb{R}^{384}$ (`256 + 128`) before feeding into H-Net's hierarchical `encoder → routing_module & chunk_layer → main_network → dechunk_layer → decoder`.
+   - `NextStatePredictor` predicts the next character representation $\hat{z}_{t+1} \in \mathbb{R}^{256}$ trained with **MSE loss** (not cross-entropy), alongside H-Net's dynamic chunking load-balancing ratio loss.
+   - Sized to **~18M parameters for the main H-Net world model** + **~2M for the character & action encoders** (**~20M total**).
    - Includes T4/CPU-safe Pure-PyTorch fallbacks for Mamba-2 SSD (`mamba2_fallback.py`), `DeChunkLayer` EMA scan (`dc.py`), `RotaryEmbedding` (`rotary.py`), and fused SDPA `CausalMHA` (`mha.py`).
 
 5. **Gradient-Based Planning Evaluation (every 500 steps)**:
@@ -95,5 +96,5 @@ python3 tests/test_planner.py
 - [hnet/utils/data.py](hnet/utils/data.py) — Streaming FineWeb-Edu character-image dataset & held-out planning eval collector
 - [hnet/utils/viz.py](hnet/utils/viz.py) — Planning metrics, HTML/terminal visualizers, and character-tile strip renderer
 - [train_planner.py](train_planner.py) — Kaggle 2× T4 DDP + WandB training & planning evaluation script
-- [configs/hnet_world_model.json](configs/hnet_world_model.json) — Default 1-stage H-Net world model config (`["m2", ["T6"], "m2"]`, ~52M params)
-- [configs/hnet_world_model_2stage.json](configs/hnet_world_model_2stage.json) — 2-stage H-Net world model config (`["m2", ["m2", ["T4"], "m2"], "m2"]`)
+- [configs/hnet_world_model.json](configs/hnet_world_model.json) — Default 1-stage H-Net world model config (`["m2", ["T4"], "m2"]`, 18.1M main / 20.1M total)
+- [configs/hnet_world_model_2stage.json](configs/hnet_world_model_2stage.json) — 2-stage H-Net world model config (`["m2", ["m1", ["T4"], "m1"], "m2"]`, 18.1M main / 20.1M total)
