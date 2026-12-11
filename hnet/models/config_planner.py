@@ -38,11 +38,13 @@ class HNetWorldModelConfig:
       5. NextStatePredictor: predicts next character representation `z_{t+1}` via MSE loss.
     """
 
-    # Character image encoder
+    # Character image encoder ("cnn" or "resnet18")
     vocab_size: int = 95
     img_size: int = 32
     img_channels: int = 3
+    encoder_type: str = "cnn"
     enc_channels: List[int] = field(default_factory=lambda: [32, 64, 128])
+    proj_hidden_dim: int = 512
     d_enc: int = 256
 
     # Latent action encoder
@@ -92,6 +94,9 @@ class HNetWorldModelConfig:
         return max(0, len(self.d_model) - 1)
 
     def validate(self) -> None:
+        assert self.encoder_type in ("cnn", "resnet18"), (
+            f"encoder_type must be 'cnn' or 'resnet18', got {self.encoder_type!r}"
+        )
         assert self.img_size >= 16 and self.img_size % 8 == 0, (
             f"img_size ({self.img_size}) must be >= 16 and divisible by 8"
         )

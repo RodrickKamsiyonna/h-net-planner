@@ -18,6 +18,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import torch
+import torch.nn.functional as F
 
 
 # 95 printable ASCII characters: ' ' (32) through '~' (126)
@@ -524,3 +525,268 @@ def normalize_image_batch(images: torch.Tensor) -> torch.Tensor:
     if images.dtype == torch.uint8:
         return images.float().div_(127.5).sub_(1.0)
     return images
+
+
+def validate_batch_mult(batch_mult: int) -> None:
+    """
+    Validates that `batch_mult` is a power of 2 (1, 2, 4, 8, ...), so each batch
+    covers all 95 characters and only scales by multiples of 2 (95, 190, 380, 760, ...).
+    """
+    if batch_mult < 1 or (batch_mult & (batch_mult - 1)) != 0:
+        raise ValueError(
+            f"batch_mult must be a power of 2 (1, 2, 4, 8, ...), got {batch_mult} "
+            f"(effective batch = batch_mult * {VOCAB_SIZE} characters)."
+        )
+
+
+def _sample_contrasting_colors_tensor(
+    n: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Vectorized GPU/CPU sampler of `n` high-contrast `(bg, fg)` RGB pairs in `[0, 1]`.
+    Mixes light/pastel, dark/terminal, and vibrant high-contrast color themes.
+    Returns `(bg, fg)` each of shape `(n, 3, 1, 1)`.
+    """
+    mode = torch.rand(n, device=device)
+
+    bg_light = torch.empty(n, 3, device=device).uniform_(0.72, 1.0)
+    fg_dark = torch.empty(n, 3, device=device).uniform_(0.0, 0.36)
+
+    bg_dark = torch.empty(n, 3, device=device).uniform_(0.0, 0.28)
+    fg_light = torch.empty(n, 3, device=device).uniform_(0.64, 1.0)
+
+    bg_color = torch.rand(n, 3, device=device)
+    fg_color = torch.rand(n, 3, device=device)
+    lum_w = torch.tensor([0.299, 0.587, 0.114], device=device)
+    lum_bg = (bg_color * lum_w).sum(dim=-1, keepdim=True)
+    lum_fg = (fg_color * lum_w).sum(dim=-1, keepdim=True)
+    low_contrast = (lum_bg - lum_fg).abs() < 0.35
+    fg_pushed = torch.where(lum_bg > 0.5, fg_color * 0.32, 0.68 + fg_color * 0.32)
+    fg_color = torch.where(low_contrast, fg_pushed, fg_color)
+
+    is_light = (mode < 0.35).unsqueeze(-1)
+    is_dark = ((mode >= 0.35) & (mode < 0.65)).unsqueeze(-1)
+
+    bg = torch.where(is_light, bg_light, torch.where(is_dark, bg_dark, bg_color))
+    fg = torch.where(is_light, fg_dark, torch.where(is_dark, fg_light, fg_color))
+    return bg.view(n, 3, 1, 1), fg.view(n, 3, 1, 1)
+
+
+class GlyphBank:
+    """
+    Pre-rasterized multi-font grayscale glyph bank for fast, 100% independent
+    multi-view GPU/CPU character augmentation (used by LeJEPA ResNet-18 pretraining).
+
+    Pre-renders all 95 printable ASCII characters across every discovered font and
+    stroke width once at startup (~1s, ~10MB RAM), then composites completely independent
+    per-tile fonts, bg/fg colors, directional gradients, affine transforms (rotation,
+    scale, shift, shear), Gaussian blur, and pixel noise on the target device.
+    """
+
+    def __init__(
+        self,
+        img_size: int = 32,
+        font_library: Optional[FontLibrary] = None,
+        extra_font_dirs: Optional[Sequence[str]] = None,
+        stroke_widths: Tuple[int, ...] = (0, 1),
+        max_angle: float = 15.0,
+        max_shift_px: float = 3.0,
+        scale_range: Tuple[float, float] = (0.72, 1.12),
+        max_shear_deg: float = 8.0,
+        blur_prob: float = 0.25,
+        max_noise_std: float = 0.03,
+    ) -> None:
+        self.img_size = img_size
+        self.font_library = font_library or FontLibrary(extra_font_dirs=extra_font_dirs)
+        self.stroke_widths = stroke_widths if img_size >= 24 else (0,)
+        self.max_angle = max_angle
+        self.max_shift_px = max_shift_px
+        self.scale_range = scale_range
+        self.max_shear_deg = max_shear_deg
+        self.blur_prob = blur_prob
+        self.max_noise_std = max_noise_std
+
+        base_font_size = max(12, int(round(img_size * 0.72)))
+        variants: List[np.ndarray] = []
+
+        for font_path in self.font_library.font_paths:
+            if font_path is None:
+                font = ImageFont.load_default()
+                ascent, descent = int(base_font_size * 0.8), int(base_font_size * 0.2)
+            else:
+                font = ImageFont.truetype(font_path, base_font_size)
+                try:
+                    ascent, descent = font.getmetrics()
+                except Exception:
+                    ascent, descent = int(base_font_size * 0.8), int(base_font_size * 0.2)
+
+            total_h = max(1, ascent + descent)
+            base_y = (img_size - total_h) / 2.0
+
+            for sw in self.stroke_widths:
+                bank = np.zeros((VOCAB_SIZE, img_size, img_size), dtype=np.uint8)
+                for cid in range(VOCAB_SIZE):
+                    ch = IDX_TO_CHAR[cid]
+                    if ch == " ":
+                        continue
+                    im = Image.new("L", (img_size, img_size), 0)
+                    dr = ImageDraw.Draw(im)
+                    try:
+                        bbox = dr.textbbox((0, 0), ch, font=font, stroke_width=sw)
+                        w = bbox[2] - bbox[0]
+                        x = (img_size - w) / 2.0 - bbox[0]
+                    except Exception:
+                        x = img_size * 0.25
+                    dr.text(
+                        (x, base_y),
+                        ch,
+                        fill=255,
+                        font=font,
+                        stroke_width=sw,
+                        stroke_fill=255,
+                    )
+                    bank[cid] = np.asarray(im, dtype=np.uint8)
+                variants.append(bank)
+
+        self._masks_cpu = torch.from_numpy(np.stack(variants, axis=0))  # (V_var, 95, H, W) uint8
+        self._masks_cache: dict[torch.device, torch.Tensor] = {}
+
+        ramp = torch.linspace(-0.5, 0.5, img_size, dtype=torch.float32)
+        self._grad_y_cpu = ramp.view(1, 1, img_size, 1).expand(1, 1, img_size, img_size).clone()
+        self._grad_x_cpu = ramp.view(1, 1, 1, img_size).expand(1, 1, img_size, img_size).clone()
+        blur_1d = torch.tensor([0.25, 0.5, 0.25], dtype=torch.float32)
+        blur_2d = torch.outer(blur_1d, blur_1d)
+        self._blur_kernel_cpu = blur_2d.view(1, 1, 3, 3).repeat(3, 1, 1, 1)
+
+    @property
+    def num_variants(self) -> int:
+        return int(self._masks_cpu.shape[0])
+
+    def _masks_on(self, device: torch.device) -> torch.Tensor:
+        if device not in self._masks_cache:
+            self._masks_cache[device] = self._masks_cpu.to(device=device)
+        return self._masks_cache[device]
+
+    @torch.no_grad()
+    def render_augmented(
+        self,
+        char_ids: torch.Tensor,
+        device: torch.device,
+        apply_noise: bool = True,
+    ) -> torch.Tensor:
+        """
+        Renders `N` independently augmented RGB character tiles for `char_ids` of shape `(N,)`.
+        Returns float32 tensor of shape `(N, 3, H, W)` in `[-1, 1]`.
+        """
+        N = int(char_ids.shape[0])
+        H = self.img_size
+        masks_bank = self._masks_on(device)
+        cids = char_ids.to(device=device, dtype=torch.long)
+
+        v_idx = torch.randint(0, self.num_variants, (N,), device=device)
+        mask = masks_bank[v_idx, cids].float().div_(255.0).unsqueeze(1)  # (N, 1, H, W)
+
+        s_lo, s_hi = self.scale_range
+        scale = torch.empty(N, device=device).uniform_(s_lo, s_hi)
+        inv_scale = 1.0 / scale
+
+        angle_deg = torch.empty(N, device=device).uniform_(-self.max_angle, self.max_angle)
+        upright = torch.rand(N, device=device) < 0.20
+        angle_deg = torch.where(upright, torch.zeros_like(angle_deg), angle_deg)
+        theta = angle_deg * (np.pi / 180.0)
+        cos_t = torch.cos(theta)
+        sin_t = torch.sin(theta)
+
+        shear_deg = torch.empty(N, device=device).uniform_(-self.max_shear_deg, self.max_shear_deg)
+        no_shear = torch.rand(N, device=device) < 0.50
+        shear_deg = torch.where(no_shear, torch.zeros_like(shear_deg), shear_deg)
+        shear = torch.tan(shear_deg * (np.pi / 180.0))
+
+        max_shift_norm = 2.0 * self.max_shift_px / float(H)
+        tx = torch.empty(N, device=device).uniform_(-max_shift_norm, max_shift_norm)
+        ty = torch.empty(N, device=device).uniform_(-max_shift_norm, max_shift_norm)
+
+        a11 = inv_scale * cos_t
+        a12 = inv_scale * (-sin_t + cos_t * shear)
+        a21 = inv_scale * sin_t
+        a22 = inv_scale * (cos_t + sin_t * shear)
+        affine = torch.stack(
+            [
+                torch.stack([a11, a12, tx], dim=-1),
+                torch.stack([a21, a22, ty], dim=-1),
+            ],
+            dim=1,
+        )
+
+        grid = F.affine_grid(affine, size=(N, 1, H, H), align_corners=False)
+        mask = F.grid_sample(
+            mask, grid, mode="bilinear", padding_mode="zeros", align_corners=False
+        ).clamp_(0.0, 1.0)
+
+        bg, fg = _sample_contrasting_colors_tensor(N, device=device)
+        grad_x = self._grad_x_cpu.to(device=device)
+        grad_y = self._grad_y_cpu.to(device=device)
+        g_angle = torch.empty(N, 1, 1, 1, device=device).uniform_(0.0, 2.0 * np.pi)
+        grad_dir = torch.cos(g_angle) * grad_x + torch.sin(g_angle) * grad_y
+        grad_amp = torch.empty(N, 3, 1, 1, device=device).uniform_(-0.12, 0.12)
+        use_grad = (torch.rand(N, 1, 1, 1, device=device) > 0.35).float()
+        bg_img = (bg + use_grad * grad_amp * grad_dir).clamp_(0.0, 1.0)
+
+        rgb = bg_img * (1.0 - mask) + fg * mask
+
+        if self.blur_prob > 0.0:
+            blur_k = self._blur_kernel_cpu.to(device=device)
+            blurred = F.conv2d(rgb, blur_k, padding=1, groups=3)
+            do_blur = (torch.rand(N, 1, 1, 1, device=device) < self.blur_prob).float()
+            rgb = rgb * (1.0 - do_blur) + blurred * do_blur
+
+        out = rgb.mul_(2.0).sub_(1.0)
+
+        if apply_noise and self.max_noise_std > 0.0:
+            noise_std = torch.empty(N, 1, 1, 1, device=device).uniform_(0.0, self.max_noise_std)
+            use_noise = (torch.rand(N, 1, 1, 1, device=device) < 0.5).float()
+            out = (out + torch.randn_like(out) * (noise_std * use_noise)).clamp_(-1.0, 1.0)
+
+        return out
+
+    @torch.no_grad()
+    def sample_multiview_batch(
+        self,
+        batch_mult: int = 1,
+        num_views: int = 4,
+        device: torch.device = torch.device("cpu"),
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Generates a multi-view LeJEPA batch covering ALL 95 characters `batch_mult` times
+        (`batch_mult` must be a power of 2: 1, 2, 4, 8, ...).
+
+        Returns:
+            views: `(batch_mult * 95, num_views, 3, H, W)` float32 tensor in `[-1, 1]`
+            char_ids: `(batch_mult * 95,)` long tensor of character indices in `[0, 94]`
+        """
+        validate_batch_mult(batch_mult)
+        base_ids = torch.arange(VOCAB_SIZE, device=device, dtype=torch.long)
+        char_ids = base_ids.repeat(batch_mult)
+        N = int(char_ids.shape[0])
+
+        expanded_ids = char_ids.unsqueeze(1).expand(N, num_views).reshape(N * num_views)
+        flat_imgs = self.render_augmented(expanded_ids, device=device, apply_noise=True)
+        views = flat_imgs.view(N, num_views, 3, self.img_size, self.img_size)
+        return views, char_ids
+
+    @torch.no_grad()
+    def sample_labeled_set(
+        self,
+        samples_per_char: int = 16,
+        device: torch.device = torch.device("cpu"),
+        apply_noise: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Generates a balanced labeled character dataset `(samples_per_char * 95, 3, H, W)`
+        for linear probe training/evaluation.
+        """
+        base_ids = torch.arange(VOCAB_SIZE, device=device, dtype=torch.long)
+        labels = base_ids.repeat(samples_per_char)
+        images = self.render_augmented(labels, device=device, apply_noise=apply_noise)
+        return images, labels

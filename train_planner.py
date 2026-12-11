@@ -51,6 +51,9 @@ def parse_args() -> argparse.Namespace:
 
     # Model & config
     p.add_argument("--config", type=str, default="configs/hnet_world_model.json")
+    p.add_argument("--encoder-type", type=str, choices=["cnn", "resnet18"], default=None, help="Character encoder type")
+    p.add_argument("--pretrained-encoder", type=str, default=None, help="Path to LeJEPA pretrained char encoder ckpt")
+    p.add_argument("--freeze-encoder", action="store_true", default=False, help="Freeze pretrained character encoder")
     p.add_argument("--img-size", type=int, default=None, help="Override character image size (default 32)")
     p.add_argument("--d-enc", type=int, default=None, help="Override character encoder embedding dim")
     p.add_argument("--d-action", type=int, default=None, help="Override latent action dim (default 128)")
@@ -347,6 +350,15 @@ def main() -> None:
 
     # Load & apply CLI overrides to config
     config = HNetWorldModelConfig.from_json(args.config)
+    if args.encoder_type is not None:
+        config.encoder_type = args.encoder_type
+    if args.pretrained_encoder is not None and args.encoder_type is None:
+        # Auto-detect encoder_type & d_enc from LeJEPA checkpoint metadata
+        _meta = torch.load(args.pretrained_encoder, map_location="cpu", weights_only=False)
+        if "encoder_type" in _meta:
+            config.encoder_type = _meta["encoder_type"]
+        if "proj_hidden_dim" in _meta:
+            config.proj_hidden_dim = int(_meta["proj_hidden_dim"])
     if args.img_size is not None:
         config.img_size = args.img_size
     if args.d_enc is not None:
@@ -392,6 +404,16 @@ def main() -> None:
 
     # Build model
     raw_model = HNetWorldModel(config=config).to(device)
+    if args.pretrained_encoder is not None:
+        ckpt_meta = raw_model.load_pretrained_char_encoder(
+            args.pretrained_encoder, freeze=args.freeze_encoder
+        )
+        if is_main:
+            print(
+                f"[H-Net World Model] Loaded pretrained {config.encoder_type} encoder from "
+                f"{args.pretrained_encoder} (epoch={ckpt_meta.get('epoch')}, "
+                f"best_acc={ckpt_meta.get('best_acc', 0.0)*100:.2f}%, frozen={args.freeze_encoder})"
+            )
     n_params = sum(p.numel() for p in raw_model.parameters())
     n_params_main = sum(p.numel() for p in raw_model.backbone.parameters()) + sum(
         p.numel() for p in raw_model.predictor.parameters()

@@ -55,10 +55,36 @@ apt-get update -qq && apt-get install -y -qq \
 
 # 3. Authenticate WandB
 export WANDB_API_KEY="your_wandb_api_key"
+```
 
-# 4. Launch 2x T4 DDP training on FineWeb-Edu (eval + WandB logging every 500 steps)
+### Stage 1: LeJEPA ResNet-18 Character Encoder Pretraining (200 epochs)
+
+Pulls multiple independently augmented views (fonts, colors, gradients, rotation, scale, shear, shift, blur, noise) of each character together with LeJEPA invariance loss + per-view SIGReg. Every batch contains **all 95 characters** (`--batch-mult` must be a power of 2: `1 -> 95`, `2 -> 190`, `4 -> 380`), and a linear classification head is trained on frozen representations **every 10 epochs** to estimate accuracy:
+
+```bash
+NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 train_char_encoder.py \
+    --epochs 200 \
+    --batch-mult 2 \
+    --num-views 4 \
+    --steps-per-epoch 50 \
+    --d-enc 256 \
+    --sigreg-weight 1.0 \
+    --lr 1e-3 \
+    --probe-interval 10 \
+    --save-dir checkpoints_encoder \
+    --wandb-project hnet-char-lejepa
+```
+
+### Stage 2: H-Net Visual World Model Planner on FineWeb-Edu
+
+Train the world model using the pretrained ResNet-18 character encoder (add `--freeze-encoder` to keep the pretrained representations fixed, or omit to fine-tune end-to-end):
+
+```bash
 NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 train_planner.py \
     --config configs/hnet_world_model.json \
+    --encoder-type resnet18 \
+    --pretrained-encoder checkpoints_encoder/best_char_encoder.pt \
+    --freeze-encoder \
     --seq-len 128 \
     --batch-size 4 \
     --grad-accum-steps 4 \
@@ -68,7 +94,7 @@ NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 train_planner.py \
     --wandb-project hnet-planner
 ```
 
-For a 2-stage hierarchical H-Net backbone, pass `--config configs/hnet_world_model_2stage.json`.
+For end-to-end training from scratch with the lightweight CNN encoder (~18.1M main / ~20.1M total), simply omit `--encoder-type resnet18 --pretrained-encoder ...`. For a 2-stage hierarchical H-Net backbone, pass `--config configs/hnet_world_model_2stage.json`.
 
 ### Logged to WandB (every 500 steps)
 - **Losses**: `loss/total`, `loss/mse`, `loss/sigreg`, `loss/sigreg_weighted`, `loss/kl`, `loss/kl_nats_raw`, `loss/kl_per_dim`, `loss/kl_weighted`, `loss/ratio`, `loss/ratio_weighted`
@@ -81,6 +107,7 @@ For a 2-stage hierarchical H-Net backbone, pass `--config configs/hnet_world_mod
 
 ```bash
 pip install -e .
+python3 tests/test_char_encoder.py
 python3 tests/test_planner.py
 ```
 
@@ -88,7 +115,9 @@ python3 tests/test_planner.py
 
 ## Key Files
 
-- [hnet/utils/char_render.py](hnet/utils/char_render.py) — `FontLibrary`, `SequenceStyle`, `CharImageRenderer` (character-to-image + sequence augmentations + same-font codebook)
+- [hnet/models/char_encoder.py](hnet/models/char_encoder.py) — `ResNet18Backbone`, `ResNet18CharEncoder`, `LeJEPACharModel`, `train_linear_probe`
+- [train_char_encoder.py](train_char_encoder.py) — Stage 1 LeJEPA ResNet-18 character encoder pretraining (all 95 chars × power-of-2 batch mult, linear probe every 10 epochs)
+- [hnet/utils/char_render.py](hnet/utils/char_render.py) — `FontLibrary`, `SequenceStyle`, `CharImageRenderer`, `GlyphBank` (fast multi-view GPU character augmentation)
 - [hnet/models/planner.py](hnet/models/planner.py) — `CharImageEncoder`, `LatentActionEncoder`, `NextStatePredictor`, `HNetWorldModel` (training + differentiable rollout + gradient-based planning)
 - [hnet/models/config_planner.py](hnet/models/config_planner.py) — `HNetWorldModelConfig`
 - [hnet/modules/sigreg.py](hnet/modules/sigreg.py) — DDP-aware SIGReg (Epps-Pulley, arXiv:2511.08544)

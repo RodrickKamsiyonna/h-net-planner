@@ -32,6 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hnet.models.char_encoder import ResNet18CharEncoder
 from hnet.models.config_planner import HNetWorldModelConfig
 from hnet.models.hnet import HNet
 from hnet.modules.block import Mamba2Wrapper
@@ -293,11 +294,18 @@ class HNetWorldModel(nn.Module):
         self.config = config
         factory_kwargs = {"device": device, "dtype": dtype}
 
-        self.char_encoder = CharImageEncoder(
-            in_channels=config.img_channels,
-            channels=tuple(config.enc_channels),  # type: ignore[arg-type]
-            d_enc=config.d_enc,
-        )
+        if config.encoder_type == "resnet18":
+            self.char_encoder: nn.Module = ResNet18CharEncoder(
+                in_channels=config.img_channels,
+                d_enc=config.d_enc,
+                proj_hidden_dim=config.proj_hidden_dim,
+            )
+        else:
+            self.char_encoder = CharImageEncoder(
+                in_channels=config.img_channels,
+                channels=tuple(config.enc_channels),  # type: ignore[arg-type]
+                d_enc=config.d_enc,
+            )
         self.sigreg = SIGReg(
             num_slices=config.sigreg_slices,
             num_points=config.sigreg_points,
@@ -335,6 +343,7 @@ class HNetWorldModel(nn.Module):
             mult=config.predictor_mult,
         )
 
+        self._encoder_frozen = False
         self.init_weights()
 
     def init_weights(self, initializer_range: float = 0.02) -> None:
@@ -344,6 +353,27 @@ class HNetWorldModel(nn.Module):
         nn.init.zeros_(self.action_encoder.mu_head.bias)
         nn.init.normal_(self.action_encoder.logvar_head.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.action_encoder.logvar_head.bias)
+
+    def load_pretrained_char_encoder(self, ckpt_path: str, freeze: bool = False) -> dict:
+        """
+        Loads a LeJEPA-pretrained ResNet-18 character encoder checkpoint produced by
+        `train_char_encoder.py` into `self.char_encoder` and optionally freezes it.
+        """
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        state = ckpt["encoder"] if "encoder" in ckpt else ckpt
+        self.char_encoder.load_state_dict(state, strict=True)
+        if freeze:
+            self._encoder_frozen = True
+            self.char_encoder.eval()
+            for p in self.char_encoder.parameters():
+                p.requires_grad_(False)
+        return ckpt
+
+    def train(self, mode: bool = True) -> "HNetWorldModel":
+        super().train(mode)
+        if self._encoder_frozen:
+            self.char_encoder.eval()
+        return self
 
     def mamba_backend(self) -> str:
         for m in self.backbone.modules():
@@ -361,11 +391,13 @@ class HNetWorldModel(nn.Module):
         flat = normalize_image_batch(images.reshape(-1, C, H, W))
         N = flat.shape[0]
 
-        if N <= chunk_size:
-            z = self.char_encoder(flat)
-        else:
-            parts = [self.char_encoder(flat[i : i + chunk_size]) for i in range(0, N, chunk_size)]
-            z = torch.cat(parts, dim=0)
+        ctx = torch.no_grad() if self._encoder_frozen else torch.enable_grad()
+        with ctx:
+            if N <= chunk_size:
+                z = self.char_encoder(flat)
+            else:
+                parts = [self.char_encoder(flat[i : i + chunk_size]) for i in range(0, N, chunk_size)]
+                z = torch.cat(parts, dim=0)
         return z.reshape(*orig_shape, self.config.d_enc)
 
     def predict_sequence(
