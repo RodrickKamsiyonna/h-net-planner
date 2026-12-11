@@ -456,8 +456,12 @@ class HNetWorldModel(nn.Module):
         # 1. Encode every character image independently
         z = self.encode_images(images)  # (B, L, d_enc)
 
-        # 2. SIGReg on encoder representations z to prevent collapse
-        sigreg_loss = self.sigreg(z)
+        # 2. SIGReg on encoder representations z to prevent collapse (diagnostic-only when encoder is frozen)
+        if self._encoder_frozen:
+            with torch.no_grad():
+                sigreg_loss = self.sigreg(z)
+        else:
+            sigreg_loss = self.sigreg(z)
 
         # 3. Extract variational latent actions from consecutive pairs (z_t, z_{t+1})
         z_curr = z[:, :-1]  # (B, L-1, d_enc)
@@ -495,7 +499,7 @@ class HNetWorldModel(nn.Module):
         )
         total_loss = (
             mse_loss
-            + self.config.sigreg_weight * sigreg_loss
+            + (0.0 if self._encoder_frozen else self.config.sigreg_weight * sigreg_loss)
             + eff_kl_weight * kl_loss
             + self.config.ratio_loss_weight * ratio_loss
         )

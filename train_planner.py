@@ -53,7 +53,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", type=str, default="configs/hnet_world_model.json")
     p.add_argument("--encoder-type", type=str, choices=["cnn", "resnet18"], default=None, help="Character encoder type")
     p.add_argument("--pretrained-encoder", type=str, default=None, help="Path to LeJEPA pretrained char encoder ckpt")
-    p.add_argument("--freeze-encoder", action="store_true", default=False, help="Freeze pretrained character encoder")
+    p.add_argument(
+        "--freeze-encoder",
+        action="store_true",
+        default=False,
+        help="Freeze character encoder (automatically enabled by default when --pretrained-encoder is set)",
+    )
+    p.add_argument(
+        "--unfreeze-encoder",
+        action="store_true",
+        default=False,
+        help="Allow gradients into a --pretrained-encoder during H-Net training (fine-tuning)",
+    )
     p.add_argument("--img-size", type=int, default=None, help="Override character image size (default 32)")
     p.add_argument("--d-enc", type=int, default=None, help="Override character encoder embedding dim")
     p.add_argument("--d-action", type=int, default=None, help="Override latent action dim (default 128)")
@@ -405,15 +416,21 @@ def main() -> None:
     # Build model
     raw_model = HNetWorldModel(config=config).to(device)
     if args.pretrained_encoder is not None:
+        should_freeze = not args.unfreeze_encoder
         ckpt_meta = raw_model.load_pretrained_char_encoder(
-            args.pretrained_encoder, freeze=args.freeze_encoder
+            args.pretrained_encoder, freeze=should_freeze
         )
         if is_main:
             print(
                 f"[H-Net World Model] Loaded pretrained {config.encoder_type} encoder from "
                 f"{args.pretrained_encoder} (epoch={ckpt_meta.get('epoch')}, "
-                f"best_acc={ckpt_meta.get('best_acc', 0.0)*100:.2f}%, frozen={args.freeze_encoder})"
+                f"best_acc={ckpt_meta.get('best_acc', 0.0)*100:.2f}%, frozen={should_freeze})"
             )
+    elif args.freeze_encoder:
+        raw_model._encoder_frozen = True
+        raw_model.char_encoder.eval()
+        for p in raw_model.char_encoder.parameters():
+            p.requires_grad_(False)
     n_params = sum(p.numel() for p in raw_model.parameters())
     n_params_main = sum(p.numel() for p in raw_model.backbone.parameters()) + sum(
         p.numel() for p in raw_model.predictor.parameters()
